@@ -13,6 +13,7 @@ const CSS=`
 .antd-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid #26262A;flex-wrap:wrap}
 .antd-head h2{margin:0 auto 0 4px;font-size:19px;font-weight:700}
 .antd button{font:inherit;font-weight:700;border:0;border-radius:12px;min-height:48px;min-width:48px;padding:0 16px;background:#232327;color:#fff;cursor:pointer;touch-action:manipulation}
+.antd-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .antd button:focus-visible{outline:3px solid #60A5FA;outline-offset:2px}
 .antd button.antd-primary{background:var(--accent,#F43F3F)}
 .antd-body{overflow:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:6px 16px 22px;flex:1}
@@ -90,10 +91,13 @@ function gatewayVerdicts(g,selfUsing=false){
   const eng=Array.isArray(h.engines)?h.engines:[];
   out.push(eng.includes('fmp4')?['ok','fMP4 route for Canvas is available']:['bad','No fMP4 route: the Pi runs gateway code from before PR #15 — Canvas and MPEG-TS cannot work. Rebuild the Pi.']);
   if(!h.version)out.push(['warn','Gateway is older than the diagnostics update (no version, transcode counts or stream hand-over). Rebuild the Pi to get the MAX_TRANSCODES fixes.']);
+  out.push(Array.isArray(h.features)&&h.features.includes('audio_tap')?['ok','Gateway audio tap is available (Canvas audio output C).']:['warn','Gateway has no audio tap yet: Canvas audio output C (network audio for the Tesla) needs the Pi rebuilt with this update.']);
   const t=h.transcodes;if(t&&t.max){const full=t.active>=t.max;const mine=selfUsing&&full&&t.active<=1;out.push([full&&!mine?'warn':'ok','Live streams in use on the Pi: '+t.active+' of '+t.max+(mine?' (this page’s stream)':full?' (all busy: another device or tab holds the slot; Canvas and MPEG-TS will get HTTP 429 until it stops)':'')])}
   return out;
 }
-function row(k,v,cls){const r=doc.createElement('div');r.className='antd-row';const a=doc.createElement('span');a.textContent=k;const b=doc.createElement('span');b.textContent=scrub(v);if(cls)b.className=cls;r.append(a,b);return r}
+function row(k,v,cls,actions){const r=doc.createElement('div');r.className='antd-row';const a=doc.createElement('span');a.textContent=k;const b=doc.createElement('span');b.textContent=scrub(v);if(cls)b.className=cls;
+  if(actions?.length){const w=doc.createElement('span');w.className='antd-actions';for(const x of actions){const bt=btn(x.label,x.active?'antd-primary':'',()=>{x.fn();setTimeout(()=>open?.refresh?.(),300)});bt.setAttribute('aria-pressed',String(!!x.active));if(x.title)bt.title=x.title;w.append(bt)}b.append(doc.createElement('br'),w)}
+  r.append(a,b);return r}
 function section(title){const s=doc.createElement('section');s.className='antd-sec';const h=doc.createElement('h3');h.textContent=title;s.append(h);return s}
 const fmtTime=t=>t?new Date(t).toLocaleTimeString():'';
 const ms=v=>v==null?'—':v+' ms';
@@ -114,7 +118,7 @@ function model(b,g){
     if(canvasSkip)sum.push(['warn','Canvas was skipped: '+canvasSkip.reason]);
     else if(canvasTry&&!canvasTry.ok&&canvasTry.error)sum.push(['bad','Canvas failed: '+canvasTry.error]);
     else if(run.chosen==='canvas')sum.push(['ok','Playing with Canvas.']);
-    if(run.chosen==='canvas'){const s2=liveStats(run);const A=s2?.audio;if(A?.path==='none')sum.push(['bad','Canvas has no sound: '+(A.reason||s2.audioIssue)]);else if(s2?.audioSink?.elementPaused||s2?.audioContext==='suspended')sum.push(['warn','Canvas sound is waiting for a tap (Tap for sound).']);else if(s2?.muted)sum.push(['warn','Sound is muted.']);else if(A?.path)sum.push([s2?.audioOut?.buffers?'ok':'warn','Canvas audio: '+A.path+(s2?.audioOut?.buffers?'':' — nothing played yet')])}
+    if(run.chosen==='canvas'){const s2=liveStats(run);const A=s2?.audio;if(s2?.audioOutMode==='network'&&!s2?.audioSink?.elementPaused)sum.push([s2?.net?.clock!=null?'ok':'warn','Canvas audio: network <audio> from the Pi (C)'+(s2?.net?.clock!=null?'':' — not playing yet')]);else if(A?.path==='none')sum.push(['bad','Canvas has no sound: '+(A.reason||s2.audioIssue)]);else if(s2?.audioSink?.elementPaused||(s2?.audioOutMode!=='network'&&s2?.audioContext==='suspended'))sum.push(['warn','Canvas sound is waiting for a tap (Tap for sound).']);else if(s2?.audioOutMode==='network')sum.push([s2?.net?.clock!=null?'ok':'warn','Canvas audio: network <audio> from the Pi (C)'+(s2?.net?.clock!=null?'':' — not playing yet')]);else if(s2?.muted)sum.push(['warn','Sound is muted.']);else if(A?.path)sum.push([s2?.audioOut?.buffers?'ok':'warn','Canvas audio: '+A.path+(s2?.audioOut?.buffers?'':' — nothing played yet')])}
     if(run.forcedUnavailable)sum.push(['warn','Your engine choice ('+ENGINE[run.forcedUnavailable.name]+') can’t be used here: '+run.forcedUnavailable.reason]);
   }else sum.push(['note','No channel played yet on this page. Play a channel, then reopen Diagnostics.']);
   add('Summary',sum.map(([c,t])=>({k:'',v:t,c})));
@@ -192,6 +196,7 @@ function model(b,g){
   return S;
 }
 // Canvas audio: codec, chosen path and why, decoder support, output sink, AudioContext, buffers played, last error.
+const P=()=>root.AntPlayer;
 function audioRows(st,b){
   const A=st.audio,o=st.audioOut,x=st.audioAdts,c=st.audioCtxInfo,k=st.audioSink,sup=A?.support||b.audio||{};const r=[];
   const PATH={'webcodecs-aac':'WebCodecs AudioDecoder (AAC)','webcodecs-opus':'WebCodecs AudioDecoder (Opus)','decode-audio-data':'Web Audio decodeAudioData (AAC as ADTS)',none:'none — no sound'};
@@ -201,9 +206,17 @@ function audioRows(st,b){
     r.push({k:'Decoder support',v:'AudioDecoder '+yes(sup.audioDecoder)+' · AAC '+yes(sup.aac)+' · Opus '+yes(sup.opus)+' · decodeAudioData(AAC) '+yes(sup.decodeAudioData)+(sup.errors?.length?' · '+sup.errors.join('; '):'')});
     if(A.conversion)r.push({k:'PCM conversion',v:A.conversion,c:'antd-warn'});
   }
-  r.push({k:'Output',v:k?(k.kind==='element'?'hidden <audio> element via MediaStream'+(k.elementPaused?' · PAUSED (tap for sound)':' · playing'):k.kind==='destination'?'AudioContext.destination':k.kind)+(k.reason?' ('+k.reason+')':'')+' · mode '+(k.mode||'auto')+(k.lastError?' · element error: '+k.lastError:''):'not created',c:k?.elementPaused?'antd-warn':''});
+  const OUT={unlock:'A · Web Audio → speakers + quiet <audio> loop (media focus)',element:'B · Web Audio → MediaStream → hidden <audio>',network:'C · network <audio> from the Pi (MP3 tap), picture follows it',direct:'D · Web Audio → speakers only'};
+  const mode=st.audioOutMode||k?.mode;const elState=k&&k.elementSource&&k.elementSource!=='none'?' · <audio> '+(k.elementPaused?'PAUSED (tap for sound)':'playing')+' ('+k.elementSource+(k.elementTime?' · '+k.elementTime+' s':'')+(k.readyState!=null?' · ready '+k.readyState:'')+')':'';
+  r.push({k:'Output',v:(mode?OUT[mode]||mode:'not created')+elState+(k?.lastError?' · element error: '+k.lastError:'')+' · setting '+(k?.setting||P()?.audio?.outputMode||'auto')+(A?.outputNote?' · '+A.outputNote:''),c:k?.elementPaused||A?.outputNote?'antd-warn':mode?'antd-ok':''});
+  const t=st.tap;r.push({k:'Audio tap (C)',v:!t?'not requested for this stream':t.state==='mp3'?'available (MP3 from the same gateway stream; no extra provider connection or slot)':t.state?'off: '+t.state.replace(/^off:/,''):'gateway has no audio tap — rebuild the Pi with this update for C',c:t?.state==='mp3'?'antd-ok':t?'antd-warn':''});
+  if(st.net)r.push({k:'Network audio',v:'asked at '+(st.net.at??0).toFixed(1)+' s · gateway started at '+(st.net.start!=null?st.net.start.toFixed(1)+' s':'…')+' · audio clock '+(st.net.clock!=null?st.net.clock.toFixed(1)+' s':'not playing yet')+' · picture '+(st.net.video!=null?st.net.video.toFixed(1)+' s':'…')+' · restarts '+(st.net.restarts||0)+(A?.netNote?' · '+A.netNote:''),c:st.net.clock!=null?'antd-ok':'antd-warn'});
+  const set=P()?.audio?.outputMode||'auto';
+  r.push({k:'Try output',v:'A = Web Audio + quiet <audio> · B = Web Audio via MediaStream <audio> · C = network <audio> from the Pi · D = Web Audio only. Tap one; only the sound restarts. Active: '+(set==='auto'?'Auto (now '+({unlock:'A',element:'B',network:'C',direct:'D'}[mode]||'?')+')':{unlock:'A',element:'B',network:'C',direct:'D'}[set]),actions:[['auto','Auto'],['unlock','A'],['element','B'],['network','C'],['direct','D']].map(([m,l])=>({label:l,active:set===m,title:OUT[m]||'Auto',fn:()=>P()?.setAudioOutput?.(m)}))});
+  const boost=P()?.audio?.boost||1;
+  r.push({k:'Boost',v:boost>1?'×'+boost+' with limiter (Web Audio routes A/B/D)':'off',actions:[1,2,4].map(x=>({label:x===1?'Off':'×'+x,active:boost===x,fn:()=>P()?.setAudioBoost?.(x)}))});
   r.push({k:'AudioContext',v:c?c.state+' · '+c.sampleRate+' Hz'+(c.baseLatency!=null?' · base latency '+Math.round(c.baseLatency*1000)+' ms':'')+(c.outputLatency?' · output latency '+Math.round(c.outputLatency*1000)+' ms':''):'not created',c:c&&c.state!=='running'?'antd-warn':c?'antd-ok':''});
-  r.push({k:'Volume',v:(st.muted?'MUTED':'volume '+Math.round((st.volume??1)*100)+'%')+(st.gainValue!=null?' · gain '+Number(st.gainValue).toFixed(2):''),c:st.muted||st.volume===0?'antd-warn':''});
+  r.push({k:'Volume',v:(st.muted?'MUTED':'volume '+Math.round((st.volume??1)*100)+'%')+(st.gainValue!=null?' · gain '+Number(st.gainValue).toFixed(2):'')+(st.audioOutMode==='network'?' (Web Audio silenced: the sound comes from the network <audio>)':''),c:st.muted||st.volume===0?'antd-warn':''});
   r.push({k:'Audio packets',v:'received '+(st.audioDecoded||0)+(x?' · decodeAudioData chunks '+x.decodedChunks+(x.errors?' · errors '+x.errors:''):'')});
   r.push({k:'Played',v:o?o.buffers+' buffers · '+o.scheduledSec.toFixed(1)+' s scheduled · '+o.aheadSec.toFixed(2)+' s ahead · late '+o.late+' ('+o.lateSec.toFixed(1)+' s) · level '+(o.level?o.level.toFixed(3):'0 (silent)'):'nothing scheduled',c:o&&o.buffers?'antd-ok':'antd-warn'});
   const last=A?.lastError||x?.lastError||o?.lastError||st.audioIssue;
@@ -239,7 +252,7 @@ async function openPanel(){
   const content=doc.createElement('div');body.append(content);
   let last=null,b=null,g=null;
   const render=()=>{if(!b||!g)return;const S=model(b,g);last=S;const frag=doc.createDocumentFragment();
-    for(const s of S){const sec=section(s.title);if(s.title==='Summary'){const box=doc.createElement('div');box.className='antd-summary';for(const r of s.rows){const p=doc.createElement('p');p.textContent=scrub(r.v);p.className=r.c==='ok'?'antd-ok':r.c==='bad'?'antd-bad':r.c==='warn'?'antd-warn':'antd-note';box.append(p)}sec.append(box)}else for(const r of s.rows)sec.append(row(r.k,r.v,r.c));frag.append(sec)}
+    for(const s of S){const sec=section(s.title);if(s.title==='Summary'){const box=doc.createElement('div');box.className='antd-summary';for(const r of s.rows){const p=doc.createElement('p');p.textContent=scrub(r.v);p.className=r.c==='ok'?'antd-ok':r.c==='bad'?'antd-bad':r.c==='warn'?'antd-warn':'antd-note';box.append(p)}sec.append(box)}else for(const r of s.rows)sec.append(row(r.k,r.v,r.c,r.actions));frag.append(sec)}
     content.replaceChildren(frag)};
   const refresh=async(full)=>{if(full||!b){content.textContent='Checking browser and gateway…';[b,g]=await Promise.all([browserInfo(),gatewayInfo()])}render()};
   const copy=btn('Copy report','antd-primary',()=>{if(last)copyReport(reportText(last),panel,toast)});

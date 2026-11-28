@@ -65,24 +65,43 @@ const offline=ok=>class{constructor(){}decodeAudioData(b,res,rej){ok?res({length
   out.play(ctx.createBuffer(2,4800,48000),5,0);assert.equal(out.stats.late,1,'fully late: dropped and counted');
   console.log('PASS scheduling: ~0.2 s batches, gap-free chaining across jitter, late buffers trimmed or dropped');}
 
-// ---- player: Tesla <audio> sink, tap-for-sound, 48 kHz context with fallback ----
+// ---- player: output modes A/B/C/D, tap-for-sound, 48 kHz context with fallback ----
 {
-  const els=[];const mk=tag=>{const e=new EventEmitter();Object.assign(e,{tagName:tag,setAttribute(){},hidden:false,paused:true,play(){if(ctxv.allowPlay){this.paused=false;return Promise.resolve()}return Promise.reject(Object.assign(Error('blocked'),{name:'NotAllowedError'}))},addEventListener(t,f){e.on(t,f)}});els.push(e);return e};
+  const els=[];const mk=tag=>{const e=new EventEmitter();const attrs={};Object.assign(e,{tagName:tag,hidden:false,paused:true,loop:false,srcObject:null,readyState:0,currentTime:0,volume:1,muted:false,
+    setAttribute(k,v){attrs[k]=v},getAttribute(k){return k==='src'?(e._src??null):attrs[k]??null},removeAttribute(k){if(k==='src')e._src=null;delete attrs[k]},load(){},pause(){e.paused=true},
+    play(){if(ctxv.allowPlay){this.paused=false;return Promise.resolve()}return Promise.reject(Object.assign(Error('blocked'),{name:'NotAllowedError'}))},addEventListener(t,f){e.on(t,f)}});
+    Object.defineProperty(e,'src',{get(){return e._src||''},set(v){e._src=v}});els.push(e);return e};
   let created=[];
   class AC{constructor(o){if(o&&o.sampleRate===48000&&ctxv.reject48)throw new DOMException('rate','NotSupportedError');created.push(o);this.state='suspended';this.sampleRate=o?.sampleRate||44100;this.destination={kind:'dest'}}createMediaStreamDestination(){return {stream:{id:'s'}}}addEventListener(){}resume(){if(ctxv.allowPlay)this.state='running';return Promise.resolve()}}
   const storage=new Map();
-  const ctxv=vm.createContext({AudioContext:AC,allowPlay:false,reject48:false,localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},navigator:{userAgent:'Mozilla/5.0 (X11; GNU/Linux) Chrome/140 Tesla/2026.38'},
+  const ctxv=vm.createContext({AudioContext:AC,allowPlay:false,reject48:false,btoa,localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},navigator:{userAgent:'Mozilla/5.0 (X11; GNU/Linux) Chrome/140 Tesla/2026.38'},
     document:{readyState:'complete',getElementById:()=>null,createElement:mk,body:{append(){},classList:{contains:()=>false}},addEventListener(){}},setTimeout,clearTimeout,crypto:globalThis.crypto});
   ctxv.globalThis=ctxv;for(const f of ['web/canvas-audio.js','web/webcodecs.js','web/player.js'])vm.runInContext(read(f),ctxv);
   const au=ctxv.AntPlayer.audio;const c=au.context();assert.equal(created[0].sampleRate,48000,'context asks for 48 kHz');
-  const node=au.output(c);assert.equal(au.sinkInfo().kind,'element','Tesla: Web Audio → MediaStream → hidden <audio>');assert.equal(els[0].srcObject.id,'s');
-  assert.equal(au.sinkBlocked(),true,'sink paused before a tap → Tap for sound');assert.equal(au.sinkInfo().lastError,null);
+  // Auto in Tesla = A: Web Audio to the speakers plus a hidden <audio> looping a real near-silent WAV.
+  assert.equal(au.resolvedMode(),'unlock');assert.equal(au.wantTap(),true,'Tesla always asks the gateway for the audio tap');
+  let node=au.output(c);assert.equal(node,c.destination);assert.equal(au.sinkInfo().kind,'destination+quiet');assert.match(els[0].src,/^data:audio\/wav;base64,/);assert.equal(els[0].loop,true);
+  assert.equal(au.sinkBlocked(),true,'quiet element paused before a tap → Tap for sound');
   await new Promise(r=>setTimeout(r,0));assert.equal(au.sinkInfo().lastError,'NotAllowedError');
-  ctxv.allowPlay=true;au.unlock(true);await new Promise(r=>setTimeout(r,0));assert.equal(au.sinkBlocked(),false,'first tap plays the sink');assert.equal(c.state,'running');
-  au.outputMode='direct';assert.equal(au.output(c),c.destination);assert.equal(au.sinkInfo().kind,'destination');assert.equal(au.sinkBlocked(),false);
-  au.outputMode='auto';
+  ctxv.allowPlay=true;au.unlock(true);await new Promise(r=>setTimeout(r,0));assert.equal(au.sinkBlocked(),false,'first tap plays it');assert.equal(c.state,'running');
+  // B: MediaStream → the same element (src cleared).
+  au.outputMode='element';node=au.output(c);assert.equal(node.stream.id,'s');assert.equal(els[0].srcObject.id,'s');assert.equal(els[0].src,'');assert.equal(au.sinkInfo().kind,'element');assert.equal(els.length,1,'one element reused');
+  // C: network element from the gateway tap; Web Audio still ends at destination (the engine mutes it).
+  au.outputMode='network';node=au.output(c);assert.equal(node,c.destination);assert.equal(au.sinkInfo().kind,'network');
+  const a=au.startNetwork('https://gw/iptv/tap/s/tok?at=12.000&sub=x',12);assert.equal(a.srcObject,null);assert.equal(a.src,'https://gw/iptv/tap/s/tok?at=12.000&sub=x');assert.equal(a.loop,false);
+  await new Promise(r=>setTimeout(r,0));assert.equal(au.netTime(),null,'no clock until it really plays');a.readyState=3;a.currentTime=1.5;assert.equal(au.netTime(),13.5);au.net.start=11.9;assert.equal(au.netTime(),13.4,'gateway-reported start wins');
+  au.setVolume(0.3);au.applyNet();assert.equal(a.volume,0.3);
+  au.stopNetwork();assert.equal(au.netTime(),null);assert.equal(els[0].src,'');
+  // D: Web Audio only, element emptied.
+  au.outputMode='direct';assert.equal(au.output(c),c.destination);assert.equal(au.sinkInfo().kind,'destination');assert.equal(au.sinkBlocked(),false);assert.equal(au.wantTap(),true);
+  au.boost=4;assert.equal(au.boost,4);au.boost=3;assert.equal(au.boost,1,'only ×1/×2/×4');
+  au.outputMode='bogus';assert.equal(au.outputMode,'auto');
   ctxv.AntPlayer.audio.ctx=null;ctxv.reject48=true;created=[];const c2=au.context();assert.ok(c2,'falls back when 48 kHz is rejected');assert.equal(created[0].sampleRate,undefined);
-  console.log('PASS output: Tesla routes canvas audio through a hidden <audio> sink, Tap for sound while it is paused, first tap starts it, direct mode, 48 kHz fallback');
+  // Quiet WAV: valid RIFF header, ±8 LSB dither (inaudible, not digital zero).
+  const w=ctxv.AntCanvasAudio.quietWav();const dv=new DataView(w.buffer);assert.equal(String.fromCharCode(...w.slice(0,4)),'RIFF');assert.equal(dv.getUint32(24,true),8000);
+  let mx=0,nz=0;for(let i=44;i<w.length;i+=2){const v=dv.getInt16(i,true);mx=Math.max(mx,Math.abs(v));if(v)nz++}assert.ok(mx<=8&&nz>1000);
+  assert.equal(ctxv.AntCanvasAudio.tapUrls('https://gw.example:8443/iptv/stream/S1/K1?mode=fmp4&cid=x','TOKEN123').audio(3.21,'sub1'),'https://gw.example:8443/iptv/tap/S1/TOKEN123?at=3.210&sub=sub1');
+  console.log('PASS output modes: A quiet-element unlock (Tesla auto), B MediaStream element, C network element + clock, D direct, one shared element, boost, tap for sound, 48 kHz fallback');
 }
 
 // ---- gateway: &audio=opus ----

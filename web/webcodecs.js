@@ -13,7 +13,7 @@ function supportReason(){
   return '';
 }
 function supported(){return !supportReason()}
-const ANT_HEADERS=['x-ant-audio','x-ant-video','x-ant-video-reason','x-ant-source-codec','x-ant-transcodes','x-ant-gateway','x-ant-replaced','retry-after','content-type'];
+const ANT_HEADERS=['x-ant-tap','x-ant-audio','x-ant-video','x-ant-video-reason','x-ant-source-codec','x-ant-transcodes','x-ant-gateway','x-ant-replaced','retry-after','content-type'];
 async function canDecode(codec='avc1.64001f',width=1280,height=720){
   if(!supported())return false;
   try{return !!(await VideoDecoder.isConfigSupported({codec,codedWidth:width,codedHeight:height})).supported}catch{return false}
@@ -34,6 +34,9 @@ class CanvasEngine extends Emitter{
   async load(url,{start=0}={}){
     if(!supported())throw Object.assign(Error('WebCodecs is not available in this browser'),{code:'CODEC_UNSUPPORTED'});
     if(!root.AntFmp4)throw Error('fMP4 demuxer missing');
+    // Gateway audio tap (output C): a fresh token per stream; old gateways ignore &tap= (no X-Ant-Tap header).
+    url=String(url).replace(/([?&])tap=[A-Za-z0-9_-]*&?/,'$1').replace(/[?&]$/,'');this.tapToken=null;this.diag.tap=null;
+    if(this.audioOpts?.wantTap?.()&&root.AntCanvasAudio?.token){this.tapToken=root.AntCanvasAudio.token();url+=(url.includes('?')?'&':'?')+'tap='+this.tapToken}
     this.url=url;this.offset=start;this.abort=new AbortController();const gen=this.gen=(this.gen||0)+1;const stale=()=>this.destroyed||gen!==this.gen;
     const t0=performance.now();const req={at:Date.now(),status:null,headers:{},ms:null};this.diag.requests.push(req);if(this.diag.requests.length>6)this.diag.requests.shift();
     this.diag.timings={request:0};
@@ -42,6 +45,7 @@ class CanvasEngine extends Emitter{
     catch(e){if(e?.name==='AbortError')throw Object.assign(Error('aborted'),{aborted:true});req.error='network: '+(e?.message||e);throw Object.assign(Error('Could not reach the gateway stream ('+(e?.message||'network error')+')'),{code:'NETWORK'})}
     req.status=response.status;req.ms=Math.round(performance.now()-t0);this.diag.timings.headers=req.ms;
     for(const h of ANT_HEADERS){const v=response.headers.get(h);if(v)req.headers[h]=v}
+    if(this.tapToken)this.diag.tap={requested:true,state:response.headers.get('x-ant-tap')||''};
     if(!response.ok){let msg='HTTP '+response.status,body={};try{body=await response.json();if(body.error)msg+=' · '+body.error;if(body.detail)msg+=' · '+body.detail;if(body.error==='transcoder_busy'&&body.max)msg+=' · '+body.active+'/'+body.max+' gateway streams in use'}catch{}
       msg='The stream didn’t start ('+msg+')';
       req.error=msg;throw Object.assign(Error(msg),{status:response.status,body,retryAfter:Number(response.headers.get('retry-after'))||0})}
@@ -80,14 +84,17 @@ class CanvasEngine extends Emitter{
     if(!A){this.audioIssue='canvas audio module did not load';d.path='none';d.reason=this.audioIssue;return}
     const sup=await A.probe();d.support=sup;
     const choice=await A.choosePath(a,sup);d.path=choice.path;d.reason=choice.reason;
-    if(choice.path==='none'){this.audioIssue=choice.reason;return}
+    if(choice.path==='none'){this.audioIssue=choice.reason;
+      // The gateway's MP3 tap needs no decoding here, so output C can still give sound.
+      // Auto also falls back to C here: it is the only route left that can make sound.
+      if((this.audioOpts?.mode?.()==='network'||this.audioOpts?.auto?.())&&this._tapReady()){this.netActive=true;this.outMode='network';this.diag.audio.outputNote='no decoder for '+a.codec+' here, so the sound comes from the Pi (C)';this.audioIssue=null;this._startNet()}
+      return}
     // One shared AudioContext (resumed by the player on every tap) so sound unlocks once per page, not per channel.
     const shared=this.audioOpts?.context?.()||null;const AC=root.AudioContext||root.webkitAudioContext;
     if(!shared&&!AC){this.audioIssue='this browser has no Web Audio';d.path='none';return}
     this.ownCtx=!shared;this.actx=shared||new AC({latencyHint:'playback'});
     this.gain=this.actx.createGain();this.gain.gain.value=this.muted?0:this.volume;
-    let node=null;try{node=this.audioOpts?.output?.(this.actx)||null}catch(e){this.diag.errors.push('audio output: '+(e?.message||e))}
-    this.gain.connect(node||this.actx.destination);
+    this._buildOutput();
     // Running ⇄ suspended: drop queued audio and resync the audio clock to the picture.
     this._onState=()=>{this._stopSources();this.audioBase=null;this.emit('audiostate',this.actx?.state)};this.actx.addEventListener?.('statechange',this._onState);
     this.aout=new A.AudioOut(this.actx,this.gain,t=>this._mediaToCtx(t));
@@ -104,6 +111,55 @@ class CanvasEngine extends Emitter{
     }
     if(this.actx.state!=='running')this.actx.resume().catch(()=>{});
   }
+  // Connect gain to the output for the current mode (A unlock / B element / C network / D direct). Re-run by
+  // setAudioOutput() to switch while the picture keeps playing.
+  _buildOutput(){
+    const o=this.audioOpts,d=this.diag.audio||{};
+    try{this.gain?.disconnect()}catch{}try{this.comp?.disconnect()}catch{}this.comp=null;this._stopNet();this.netActive=false;
+    let mode=o?.mode?.()||'direct';d.outputNote='';
+    if(mode==='network'&&!this._tapReady()){d.outputNote='Network audio (C) unavailable: '+this._tapWhy()+'. Using A (Web Audio + quiet element) instead.';mode='unlock'}
+    this.outMode=mode;
+    if(!this.actx||!this.gain){if(mode==='network'){this.netActive=true;this._startNet()}return}
+    let node=null;try{node=o?.output?.(this.actx,mode)||null}catch(e){this.diag.errors.push('audio output: '+(e?.message||e))}
+    node=node||this.actx.destination;
+    const boost=o?.boost?.()||1;
+    if(boost>1&&mode!=='network'&&typeof this.actx.createDynamicsCompressor==='function'){
+      // Louder, with a limiter so the boost can't clip.
+      const c=this.actx.createDynamicsCompressor();try{c.threshold.value=-6;c.knee.value=0;c.ratio.value=20;c.attack.value=0.003;c.release.value=0.1}catch{}
+      this.gain.connect(c);c.connect(node);this.comp=c;
+    }else this.gain.connect(node);
+    this.netActive=mode==='network';this._applyGain();
+    if(this.netActive)this._startNet();
+  }
+  _tapReady(){return !!(this.diag.tap?.state==='mp3'&&root.AntCanvasAudio?.tapUrls?.(this.url,this.tapToken))}
+  _tapWhy(){const t=this.diag.tap;if(!t)return 'this stream was started without the audio tap (pick C, then reload the channel)';
+    if(!t.state)return 'the Pi gateway has no audio tap yet (rebuild the Pi with this update)';
+    return {'off:no-audio':'the channel has no audio track','off:disabled':'AUDIO_TAP=0 on the Pi','off:probe-failed':'the gateway could not check the stream for audio','off:no-mp3-encoder':'the Pi’s ffmpeg has no MP3 encoder (libmp3lame)'}[t.state]||t.state}
+  _startNet(at){
+    const A=root.AntCanvasAudio,U=A?.tapUrls?.(this.url,this.tapToken);if(!U||!this.audioOpts?.startNetwork)return;
+    const now=this._clock();const t=at??(now!=null?now:(this.frames[0]?this.frames[0].timestamp/1e6:0));
+    const sub=A.token(10);this.net={sub,at:t,start:null,started:performance.now(),lastOk:performance.now(),restarts:(this.net?.restarts??this.netRestarts??-1)+1,U};this.netRestarts=this.net.restarts;
+    this.audioOpts.startNetwork(U.audio(t,sub),t);
+    // Where the gateway actually started this listener (it can differ from ?at= if that time had already left its buffer).
+    let tries=0;const ask=()=>{if(this.net?.sub!==sub||this.destroyed)return;tries++;
+      fetch(U.info(sub),{cache:'no-store',credentials:'omit'}).then(r=>r.ok?r.json():null).then(j=>{if(this.net?.sub!==sub)return;
+        if(j&&j.start!=null){this.net.start=j.start;this.audioOpts.setNetStart?.(j.start)}else if(tries<8)setTimeout(ask,1000)}).catch(()=>{if(tries<8)setTimeout(ask,1500)})};
+    setTimeout(ask,800);
+  }
+  _stopNet(){if(this.net){this.net=null;try{this.audioOpts?.stopNetwork?.()}catch{}}}
+  // Network audio is the master clock in C: restart it if it dies, or if it falls far behind the queued picture.
+  _netWatch(){
+    const n=this.net;if(!n||this.paused)return;const t=performance.now();const nt=this.audioOpts?.netTime?.();
+    if(nt!=null)n.lastOk=t;
+    if(t-n.started<4000)return;
+    const behind=nt!=null&&this.frames.length>=40&&this.frames[0].timestamp/1e6-nt>2.5;
+    if(t-n.lastOk>5000||behind){const at=behind?this.frames[0].timestamp/1e6:undefined;this.diag.audio&&(this.diag.audio.netNote=(behind?'network audio was behind the picture':'network audio stopped')+', restarted');this._startNet(at)}
+  }
+  setAudioOutput(){
+    if(this.destroyed)return false;this._stopSources();this.audioBase=null;this._buildOutput();
+    if(this.actx&&this.actx.state!=='running')this.actx.resume().catch(()=>{});
+    this.emit('audiostate',this.actx?.state);return true;
+  }
   _mediaToCtx(t){
     if(this.destroyed||this.paused||this.base==null||!this.actx)return null;
     if(this.audioBase==null)this.audioBase={media:this._clock(),ctx:this.actx.currentTime};
@@ -119,19 +175,20 @@ class CanvasEngine extends Emitter{
         this.vdec.decode(new EncodedVideoChunk({type:s.key?'key':'delta',timestamp:ts,duration:dur,data:s.data}));
       }else if(s.kind==='audio'){
         if(this.adec&&this.adec.state==='configured')this.adec.decode(new EncodedAudioChunk({type:'key',timestamp:ts,duration:dur,data:s.data}));
-        else if(this.adts&&this.actx?.state==='running'&&!this.paused){this.diag.audioDecoded++;this.adts.push(s.data,s.pts/s.timescale)}
+        else if(this.adts&&!this.netActive&&this.actx?.state==='running'&&!this.paused){this.diag.audioDecoded++;this.adts.push(s.data,s.pts/s.timescale)}
       }
     }
   }
   _clock(){
     // Media time in seconds. Audio clock when audio runs, otherwise a wall clock.
     if(this.base==null)return null;
+    if(this.netActive){const nt=this.audioOpts?.netTime?.();if(nt!=null)return nt}
     if(this.actx&&this.actx.state==='running'&&this.audioBase!=null)return this.audioBase.media+(this.actx.currentTime-this.audioBase.ctx);
     return this.base.media+(performance.now()-this.base.wall)/1000;
   }
   _audio(d){
     // Never queue audio on a suspended context: it would all play late, at once, when sound unlocks.
-    if(this.destroyed||!this.actx||this.actx.state!=='running'||this.paused||!this.aout){d.close();return}
+    if(this.destroyed||this.netActive||!this.actx||this.actx.state!=='running'||this.paused||!this.aout){d.close();return}
     const t=d.timestamp/1e6,rate=d.sampleRate;
     try{const r=root.AntCanvasAudio.planes(d);if(r.converted&&!this.diag.audio.conversion)this.diag.audio.conversion=r.converted;this.aout.push(r.planes,rate,t)}
     catch(e){const m='audio copy: '+String(e?.message||e);if(this.diag.audio&&this.diag.audio.lastError!==m){this.diag.audio.lastError=m;this.diag.errors.push(m)}}
@@ -140,6 +197,7 @@ class CanvasEngine extends Emitter{
   _raf(){
     if(this.destroyed)return;
     requestAnimationFrame(this._raf);
+    if(this.netActive){const t=performance.now();if(!(t-(this._lastWatch||0)<1000)){this._lastWatch=t;this._netWatch()}}
     if(this.paused||!this.frames.length){if(!this.paused&&this.drawn&&performance.now()-(this.lastPaint||0)>1500&&!this.waiting){this.waiting=true;this.emit('waiting')}return}
     if(this.base==null){const f=this.frames[0];this.base={media:f.timestamp/1e6,wall:performance.now()+(this.live?250:0)};}
     const now=this._clock();
@@ -147,7 +205,7 @@ class CanvasEngine extends Emitter{
     while(this.frames.length&&this.frames[0].timestamp/1e6<=now+0.008){if(frame){frame.close();this.dropped++}frame=this.frames.shift()}
     if(!frame){
       // Far behind (e.g. a stall): resync the clock to the next frame instead of waiting.
-      if(this.frames[0].timestamp/1e6-now>2){this.base=null;this.audioBase=null}
+      if(this.frames[0].timestamp/1e6-now>2&&!(this.netActive&&this.audioOpts?.netTime?.()!=null)){this.base=null;this.audioBase=null}
       return;
     }
     if(this.canvas.width!==frame.displayWidth||this.canvas.height!==frame.displayHeight){this.canvas.width=frame.displayWidth;this.canvas.height=frame.displayHeight}
@@ -161,10 +219,10 @@ class CanvasEngine extends Emitter{
     if(this.live&&this.url){// Live: pausing drops behind, so jump back to live.
       const url=this.url;this._teardown(false);this.paused=false;return this.load(url).then(()=>this.emit('play'))}
     this.base=null;this.audioBase=null;this.actx?.resume().catch(()=>{});this.emit('play');return Promise.resolve()}
-  pause(){this.paused=true;this._stopSources();this.audioBase=null;if(this.ownCtx)this.actx?.suspend().catch(()=>{});this.emit('pause')}
+  pause(){this.paused=true;this._stopSources();this.audioBase=null;this._stopNet();if(this.ownCtx)this.actx?.suspend().catch(()=>{});this.emit('pause')}
   // Sound can't play yet: the AudioContext is suspended, or Tesla's <audio> sink is paused (needs a tap).
-  get audioBlocked(){return !!(this.actx&&!this.paused&&(this.actx.state!=='running'||this.audioOpts?.sinkBlocked?.()))}
-  _applyGain(){if(!this.gain)return;const g=this.muted?0:this.volume;try{this.gain.gain.setValueAtTime(g,this.actx.currentTime)}catch{this.gain.gain.value=g}}
+  get audioBlocked(){if(this.paused)return false;if(this.netActive)return !!this.audioOpts?.sinkBlocked?.();return !!(this.actx&&(this.actx.state!=='running'||this.audioOpts?.sinkBlocked?.()))}
+  _applyGain(){try{if(this.netActive)this.audioOpts?.applyNet?.()}catch{}if(!this.gain)return;const g=this.netActive||this.muted?0:this.volume*(this.audioOpts?.boost?.()||1);try{this.gain.gain.setValueAtTime(g,this.actx.currentTime)}catch{this.gain.gain.value=g}}
   setMuted(m){this.muted=!!m;this._applyGain();if(!m&&this.actx&&this.actx.state!=='running')this.actx.resume().catch(()=>{})}
   setVolume(v){this.volume=Math.min(1,Math.max(0,Number(v)||0));this._applyGain()}
   _stopSources(){this.aout?.stop()}
@@ -174,15 +232,15 @@ class CanvasEngine extends Emitter{
     for(const f of this.frames)try{f.close()}catch{};this.frames=[];
     try{this.vdec&&this.vdec.state!=='closed'&&this.vdec.close()}catch{}
     try{this.adec&&this.adec.state!=='closed'&&this.adec.close()}catch{}
-    this._stopSources();try{this.gain?.disconnect()}catch{}
+    this._stopSources();this._stopNet();this.netActive=false;try{this.gain?.disconnect()}catch{}try{this.comp?.disconnect()}catch{}this.comp=null;
     try{if(this._onState)this.actx?.removeEventListener?.('statechange',this._onState)}catch{}
     try{if(this.ownCtx)this.actx?.close()}catch{}
     try{this.adts?.close()}catch{}
     this.vdec=this.adec=this.adts=this.aout=this.actx=this.gain=this._onState=null;this.base=this.audioBase=null;this.gotKey=false;this.drawn=0;
     if(removeCanvas)this.canvas.remove();
   }
-  stats(){return {...this.diag,drawn:this.drawn,dropped:this.dropped,queued:this.frames.length,decodeQueue:this.vdec?.decodeQueueSize||0,videoDecoder:this.vdec?.state||'none',audioDecoder:this.adec?.state||'none',audioContext:this.actx?.state||'none',audioIssue:this.audioIssue,audioOut:this.aout?{...this.aout.stats}:null,audioAdts:this.adts?{...this.adts.stats}:null,audioCtxInfo:this.actx?{state:this.actx.state,sampleRate:this.actx.sampleRate,baseLatency:this.actx.baseLatency,outputLatency:this.actx.outputLatency}:null,audioSink:this.audioOpts?.sinkInfo?.()||(this.actx?{kind:'destination'}:null),gainValue:this.gain?this.gain.gain.value:null,muted:this.muted,volume:this.volume}}
-  destroy(){this.destroyed=true;this._teardown(true)}
+  stats(){return {...this.diag,drawn:this.drawn,dropped:this.dropped,queued:this.frames.length,decodeQueue:this.vdec?.decodeQueueSize||0,videoDecoder:this.vdec?.state||'none',audioDecoder:this.adec?.state||'none',audioContext:this.actx?.state||'none',audioIssue:this.audioIssue,audioOut:this.aout?{...this.aout.stats}:null,audioAdts:this.adts?{...this.adts.stats}:null,audioCtxInfo:this.actx?{state:this.actx.state,sampleRate:this.actx.sampleRate,baseLatency:this.actx.baseLatency,outputLatency:this.actx.outputLatency}:null,audioSink:this.audioOpts?.sinkInfo?.()||(this.actx?{kind:'destination'}:null),gainValue:this.gain?this.gain.gain.value:null,muted:this.muted,volume:this.volume,audioOutMode:this.outMode||null,tap:this.diag.tap,net:this.net?{at:this.net.at,start:this.net.start,restarts:this.net.restarts,clock:this.audioOpts?.netTime?.()??null,video:this._clock()}:null}}
+  destroy(){this.destroyed=true;this._teardown(true);try{this.audioOpts?.pauseSink?.()}catch{}}
 }
 root.AntCanvasEngine={CanvasEngine,supported,supportReason,canDecode,canDecodeHevc};
 })(typeof globalThis!=='undefined'?globalThis:window);
