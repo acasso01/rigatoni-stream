@@ -130,14 +130,14 @@ export function assertRelayInput(input){
   if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!/^\/media\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw Error('unsafe_target');
   return url.href;
 }
-export function fmp4Arguments(input,{video='copy',start=0,live=true,height=1080,hlsOptions=[]}={}){
+export function fmp4Arguments(input,{video='copy',start=0,live=true,height=1080,hlsOptions=[],audio='aac'}={}){
   const src=assertRelayInput(input);
   const seek=!live&&start>0?['-ss',String(Math.floor(start))]:[];
   const v=video==='transcode'
     ?['-c:v','libx264','-preset','veryfast','-tune','zerolatency','-profile:v','high','-level:v','4.1','-pix_fmt','yuv420p','-g','48','-keyint_min','48','-sc_threshold','0','-vf','scale=-2:min('+Math.max(240,Math.min(2160,Number(height)||1080))+'\\,ih)']
     :['-c:v','copy'];
   return ['-nostdin','-v','error','-protocol_whitelist','http,tcp,crypto',...hlsOptions,'-rw_timeout','15000000','-fflags','+genpts+discardcorrupt',...(live?[]:['-re']),...seek,'-i',src,
-    '-map','0:v:0','-map','0:a:0?',...v,'-c:a','aac','-b:a','160k','-ac','2','-ar','48000',
+    '-map','0:v:0','-map','0:a:0?',...v,...(audio==='opus'?['-c:a','libopus','-b:a','128k']:['-c:a','aac','-b:a','160k']),'-ac','2','-ar','48000',
     '-f','mp4','-movflags','frag_keyframe+empty_moov+default_base_moof','-frag_duration','1000000','-muxdelay','0','pipe:1'];
 }
 export function tsArguments(input,{hlsOptions=[]}={}){

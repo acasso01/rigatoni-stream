@@ -64,6 +64,11 @@ CORS). `/health` adds `version`, `features`, `transcodes {max,active,waiting}`, 
 optional `commit` (set `GATEWAY_COMMIT`). All of these are optional environment variables with
 defaults in code, so `compose.yaml` does not need editing.
 
+Canvas audio (2026.11.28-audio): `&audio=opus` on the fMP4 route encodes audio with libopus instead of
+AAC (`X-Ant-Audio: aac|opus`, `/health` feature `audio_opus`). The page only asks for it when the browser's
+WebCodecs AudioDecoder rejects AAC but accepts Opus; older gateways ignore the parameter and keep sending AAC,
+which the page then decodes with Web Audio `decodeAudioData`.
+
 The web player's **Playback diagnostics** panel (ⓘ chip in the player, engine menu, Settings, or
 `xtream.html#diagnostics`) shows all of this next to the browser's WebCodecs/MSE support.
 
