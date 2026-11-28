@@ -13,7 +13,7 @@ function supportReason(){
   return '';
 }
 function supported(){return !supportReason()}
-const ANT_HEADERS=['x-ant-video','x-ant-video-reason','x-ant-source-codec','x-ant-transcodes','x-ant-gateway','x-ant-replaced','retry-after','content-type'];
+const ANT_HEADERS=['x-ant-audio','x-ant-video','x-ant-video-reason','x-ant-source-codec','x-ant-transcodes','x-ant-gateway','x-ant-replaced','retry-after','content-type'];
 async function canDecode(codec='avc1.64001f',width=1280,height=720){
   if(!supported())return false;
   try{return !!(await VideoDecoder.isConfigSupported({codec,codedWidth:width,codedHeight:height})).supported}catch{return false}
@@ -71,23 +71,43 @@ class CanvasEngine extends Emitter{
     this.vdec=new VideoDecoder({output:f=>{if(this.destroyed){f.close();return}this.diag.decoded++;this.frames.push(f)},error:e=>{this.diag.errors.push('VideoDecoder: '+(e?.name?e.name+' ':'')+String(e?.message||e));this.emit('error',e);this._fail?.(e)}});
     this.vdec.configure(vconfig);
     this.audioIssue=null;
-    if(a&&a.codec&&typeof root.AudioDecoder!=='function')this.audioIssue='this browser has no WebCodecs audio decoder';
-    else if(a&&a.codec){
-      const aconfig={codec:a.codec,sampleRate:a.sampleRate,numberOfChannels:a.channels,...(a.description?{description:a.description}:{})};
-      const ok=await AudioDecoder.isConfigSupported(aconfig).then(r=>r.supported).catch(()=>false);if(this.diag.audio)this.diag.audio.configSupported=!!ok;
-      if(!ok)this.audioIssue='this browser cannot decode '+a.codec+' audio';
-      else{
-        // One shared AudioContext (resumed by the player on every tap) so sound unlocks once per page, not per channel.
-        const shared=this.audioOpts?.context?.()||null;const AC=root.AudioContext||root.webkitAudioContext;
-        this.ownCtx=!shared;this.actx=shared||new AC({latencyHint:'playback'});
-        this.gain=this.actx.createGain();this.gain.gain.value=this.muted?0:this.volume;this.gain.connect(this.actx.destination);
-        // Running ⇄ suspended: drop queued audio and resync the audio clock to the picture.
-        this._onState=()=>{this._stopSources();this.audioBase=null;this.emit('audiostate',this.actx?.state)};this.actx.addEventListener?.('statechange',this._onState);
-        this.adec=new AudioDecoder({output:d=>{this.diag.audioDecoded++;this._audio(d)},error:e=>{this.diag.errors.push('AudioDecoder: '+String(e?.message||e));this.adec=null;this.audioIssue='audio decoder error'}});this.adec.configure(aconfig);
-        if(this.actx.state!=='running')this.actx.resume().catch(()=>{});
-      }
-    }
+    if(a&&a.codec)await this._initAudio(a);
     this.emit('loadedmetadata',{width:v.width,height:v.height,codec:v.codec,audio:a?.codec||null});
+  }
+  // Audio: pick the decode path (web/canvas-audio.js), build gain → output (destination or Tesla's <audio> sink).
+  async _initAudio(a){
+    const A=root.AntCanvasAudio;const d=this.diag.audio;
+    if(!A){this.audioIssue='canvas audio module did not load';d.path='none';d.reason=this.audioIssue;return}
+    const sup=await A.probe();d.support=sup;
+    const choice=await A.choosePath(a,sup);d.path=choice.path;d.reason=choice.reason;
+    if(choice.path==='none'){this.audioIssue=choice.reason;return}
+    // One shared AudioContext (resumed by the player on every tap) so sound unlocks once per page, not per channel.
+    const shared=this.audioOpts?.context?.()||null;const AC=root.AudioContext||root.webkitAudioContext;
+    if(!shared&&!AC){this.audioIssue='this browser has no Web Audio';d.path='none';return}
+    this.ownCtx=!shared;this.actx=shared||new AC({latencyHint:'playback'});
+    this.gain=this.actx.createGain();this.gain.gain.value=this.muted?0:this.volume;
+    let node=null;try{node=this.audioOpts?.output?.(this.actx)||null}catch(e){this.diag.errors.push('audio output: '+(e?.message||e))}
+    this.gain.connect(node||this.actx.destination);
+    // Running ⇄ suspended: drop queued audio and resync the audio clock to the picture.
+    this._onState=()=>{this._stopSources();this.audioBase=null;this.emit('audiostate',this.actx?.state)};this.actx.addEventListener?.('statechange',this._onState);
+    this.aout=new A.AudioOut(this.actx,this.gain,t=>this._mediaToCtx(t));
+    const startAdts=why=>{
+      if(!/^mp4a\.40\./.test(a.codec)||!sup.decodeAudioData){this.audioIssue=why;d.path='none';d.reason=why;return}
+      this.adec=null;this.adts=new A.AdtsDecoder(this.actx,this.aout,a);d.path='decode-audio-data';d.reason=why+'; using Web Audio decodeAudioData';
+    };
+    if(choice.path==='decode-audio-data')startAdts(choice.reason.replace(/; using Web Audio decodeAudioData$/,''));
+    else{
+      try{
+        this.adec=new AudioDecoder({output:x=>{this.diag.audioDecoded++;this._audio(x)},error:e=>{const m='AudioDecoder: '+String(e?.message||e);this.diag.errors.push(m);d.lastError=m;this.adec=null;startAdts('AudioDecoder failed ('+String(e?.message||e)+')');this.emit('audiostate',this.actx?.state)}});
+        this.adec.configure(choice.config);
+      }catch(e){startAdts('AudioDecoder.configure failed ('+String(e?.message||e)+')')}
+    }
+    if(this.actx.state!=='running')this.actx.resume().catch(()=>{});
+  }
+  _mediaToCtx(t){
+    if(this.destroyed||this.paused||this.base==null||!this.actx)return null;
+    if(this.audioBase==null)this.audioBase={media:this._clock(),ctx:this.actx.currentTime};
+    return this.audioBase.ctx+(t-this.audioBase.media);
   }
   _samples(samples){
     if(this.destroyed||!this.vdec)return;
@@ -97,8 +117,9 @@ class CanvasEngine extends Emitter{
         if(!this.gotKey&&!s.key)continue;this.gotKey=true;
         if(this.vdec.state!=='configured')continue;
         this.vdec.decode(new EncodedVideoChunk({type:s.key?'key':'delta',timestamp:ts,duration:dur,data:s.data}));
-      }else if(s.kind==='audio'&&this.adec&&this.adec.state==='configured'){
-        this.adec.decode(new EncodedAudioChunk({type:'key',timestamp:ts,duration:dur,data:s.data}));
+      }else if(s.kind==='audio'){
+        if(this.adec&&this.adec.state==='configured')this.adec.decode(new EncodedAudioChunk({type:'key',timestamp:ts,duration:dur,data:s.data}));
+        else if(this.adts&&this.actx?.state==='running'&&!this.paused){this.diag.audioDecoded++;this.adts.push(s.data,s.pts/s.timescale)}
       }
     }
   }
@@ -110,17 +131,10 @@ class CanvasEngine extends Emitter{
   }
   _audio(d){
     // Never queue audio on a suspended context: it would all play late, at once, when sound unlocks.
-    if(this.destroyed||!this.actx||this.actx.state!=='running'){d.close();return}
-    const t=d.timestamp/1e6;
-    try{
-      const buf=this.actx.createBuffer(d.numberOfChannels,d.numberOfFrames,d.sampleRate);
-      for(let c=0;c<d.numberOfChannels;c++){const plane=new Float32Array(d.numberOfFrames);d.copyTo(plane,{planeIndex:c,format:'f32-planar'});buf.copyToChannel(plane,c)}
-      if(this.audioBase==null&&this.base!=null){this.audioBase={media:this._clock(),ctx:this.actx.currentTime}}
-      if(this.audioBase!=null&&!this.paused){
-        const when=this.audioBase.ctx+(t-this.audioBase.media);
-        if(when>=this.actx.currentTime-0.02){const src=this.actx.createBufferSource();src.buffer=buf;src.connect(this.gain);src.onended=()=>this.sources.delete(src);this.sources.add(src);src.start(Math.max(when,this.actx.currentTime))}
-      }
-    }catch{}
+    if(this.destroyed||!this.actx||this.actx.state!=='running'||this.paused||!this.aout){d.close();return}
+    const t=d.timestamp/1e6,rate=d.sampleRate;
+    try{const r=root.AntCanvasAudio.planes(d);if(r.converted&&!this.diag.audio.conversion)this.diag.audio.conversion=r.converted;this.aout.push(r.planes,rate,t)}
+    catch(e){const m='audio copy: '+String(e?.message||e);if(this.diag.audio&&this.diag.audio.lastError!==m){this.diag.audio.lastError=m;this.diag.errors.push(m)}}
     d.close();
   }
   _raf(){
@@ -148,11 +162,12 @@ class CanvasEngine extends Emitter{
       const url=this.url;this._teardown(false);this.paused=false;return this.load(url).then(()=>this.emit('play'))}
     this.base=null;this.audioBase=null;this.actx?.resume().catch(()=>{});this.emit('play');return Promise.resolve()}
   pause(){this.paused=true;this._stopSources();this.audioBase=null;if(this.ownCtx)this.actx?.suspend().catch(()=>{});this.emit('pause')}
-  get audioBlocked(){return !!(this.actx&&this.actx.state!=='running'&&!this.paused)}
+  // Sound can't play yet: the AudioContext is suspended, or Tesla's <audio> sink is paused (needs a tap).
+  get audioBlocked(){return !!(this.actx&&!this.paused&&(this.actx.state!=='running'||this.audioOpts?.sinkBlocked?.()))}
   _applyGain(){if(!this.gain)return;const g=this.muted?0:this.volume;try{this.gain.gain.setValueAtTime(g,this.actx.currentTime)}catch{this.gain.gain.value=g}}
   setMuted(m){this.muted=!!m;this._applyGain();if(!m&&this.actx&&this.actx.state!=='running')this.actx.resume().catch(()=>{})}
   setVolume(v){this.volume=Math.min(1,Math.max(0,Number(v)||0));this._applyGain()}
-  _stopSources(){for(const s of this.sources)try{s.stop()}catch{};this.sources.clear()}
+  _stopSources(){this.aout?.stop()}
   _teardown(removeCanvas){
     try{this.abort?.abort()}catch{}
     try{this.reader?.cancel().catch(()=>{})}catch{}
@@ -162,10 +177,11 @@ class CanvasEngine extends Emitter{
     this._stopSources();try{this.gain?.disconnect()}catch{}
     try{if(this._onState)this.actx?.removeEventListener?.('statechange',this._onState)}catch{}
     try{if(this.ownCtx)this.actx?.close()}catch{}
-    this.vdec=this.adec=this.actx=this.gain=this._onState=null;this.base=this.audioBase=null;this.gotKey=false;this.drawn=0;
+    try{this.adts?.close()}catch{}
+    this.vdec=this.adec=this.adts=this.aout=this.actx=this.gain=this._onState=null;this.base=this.audioBase=null;this.gotKey=false;this.drawn=0;
     if(removeCanvas)this.canvas.remove();
   }
-  stats(){return {...this.diag,drawn:this.drawn,dropped:this.dropped,queued:this.frames.length,decodeQueue:this.vdec?.decodeQueueSize||0,videoDecoder:this.vdec?.state||'none',audioDecoder:this.adec?.state||'none',audioContext:this.actx?.state||'none',audioIssue:this.audioIssue,muted:this.muted,volume:this.volume}}
+  stats(){return {...this.diag,drawn:this.drawn,dropped:this.dropped,queued:this.frames.length,decodeQueue:this.vdec?.decodeQueueSize||0,videoDecoder:this.vdec?.state||'none',audioDecoder:this.adec?.state||'none',audioContext:this.actx?.state||'none',audioIssue:this.audioIssue,audioOut:this.aout?{...this.aout.stats}:null,audioAdts:this.adts?{...this.adts.stats}:null,audioCtxInfo:this.actx?{state:this.actx.state,sampleRate:this.actx.sampleRate,baseLatency:this.actx.baseLatency,outputLatency:this.actx.outputLatency}:null,audioSink:this.audioOpts?.sinkInfo?.()||(this.actx?{kind:'destination'}:null),gainValue:this.gain?this.gain.gain.value:null,muted:this.muted,volume:this.volume}}
   destroy(){this.destroyed=true;this._teardown(true)}
 }
 root.AntCanvasEngine={CanvasEngine,supported,supportReason,canDecode,canDecodeHevc};

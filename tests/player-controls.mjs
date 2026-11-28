@@ -33,7 +33,7 @@ function fire(type,target,extra={}){const e=Object.assign(new Ev(type,target),ex
 const storage=new Map();
 const ctx=vm.createContext({document:doc,localStorage:{getItem:k=>storage.has(k)?storage.get(k):null,setItem:(k,v)=>storage.set(k,String(v))},navigator:{userAgent:'Mozilla/5.0 Chrome Tesla/2026.44'},isSecureContext:true,MediaSource:function(){},setTimeout,clearTimeout,setInterval:()=>0,requestAnimationFrame:()=>0,performance,AbortController});
 ctx.globalThis=ctx;
-for(const f of ['web/titles.js','web/fmp4.js','web/webcodecs.js','web/player.js'])vm.runInContext(read(f),ctx);
+for(const f of ['web/titles.js','web/fmp4.js','web/canvas-audio.js','web/webcodecs.js','web/player.js'])vm.runInContext(read(f),ctx);
 const P=ctx.AntPlayer,A=ctx.AntAudio;
 assert.ok(P&&A,'player + audio exported');
 assert.equal(video.controls,false,'native controls removed (their tap-to-pause is gone)');assert.equal(video.getAttribute('controls'),null);
@@ -76,7 +76,7 @@ console.log('PASS autoplay: blocked sound starts muted, first tap (or the speake
 class Param{constructor(){this.value=1}setValueAtTime(v){this.value=v}}
 class FakeCtx{constructor(){this.state='suspended';this.currentTime=0;this.destination={};this.l=[];this.started=0}
   createGain(){return {gain:new Param(),connect(){},disconnect(){this.off=true}}}
-  createBuffer(){return {copyToChannel(){}}}createBufferSource(){const c=this;return {connect(){},start(){c.started++},stop(){}}}
+  createBuffer(ch,n,rate){return {duration:n/rate,copyToChannel(){},getChannelData:()=>new Float32Array(n)}}createBufferSource(){const c=this;return {connect(){},start(){c.started++},stop(){}}}
   addEventListener(t,f){this.l.push(f)}removeEventListener(){}resume(){this.state='running';this.l.forEach(f=>f());return Promise.resolve()}suspend(){this.state='suspended';return Promise.resolve()}close(){this.closed=true}}
 const shared=new FakeCtx();
 ctx.AudioDecoder=class{static isConfigSupported(){return Promise.resolve({supported:true})}configure(){}};ctx.AudioDecoder.prototype.state='configured';
@@ -90,7 +90,7 @@ CE.base={media:0,wall:performance.now()};
 const frame=()=>({timestamp:0,numberOfChannels:2,numberOfFrames:1024,sampleRate:48000,copyTo(){},close(){}});
 CE._audio(frame());assert.equal(shared.started,0,'no audio queued on a suspended context');
 shared.state='running';shared.l.forEach(f=>f());assert.equal(CE.audioBlocked,false);
-CE._audio(frame());assert.equal(shared.started,1,'audio plays once the context runs');
+for(let i=0;i<10;i++)CE._audio({...frame(),timestamp:i*21333});assert.equal(shared.started,1,'audio plays once the context runs (batched ~0.2 s per buffer)');
 CE.setVolume(0.8);assert.equal(CE.gain.gain.value,0.8);CE.setMuted(true);assert.equal(CE.gain.gain.value,0);CE.setMuted(false);assert.equal(CE.gain.gain.value,0.8);
 CE.pause();assert.equal(shared.state,'running','pausing one stream never suspends the shared context');
 CE.destroy();assert.ok(!shared.closed,'shared context survives engine teardown');

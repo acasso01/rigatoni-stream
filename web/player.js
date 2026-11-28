@@ -47,14 +47,42 @@ const audio={
   get volume(){const v=parseFloat(store.get('ant-volume','1'));return isFinite(v)?clamp01(v):1},
   get muted(){return store.get('ant-muted','0')==='1'},
   get silent(){return this.muted||this.autoMuted},
+  // The gateway always sends 48 kHz audio; matching the context avoids resampling every buffer.
+  // A device that rejects 48 kHz gets its default rate instead.
   context(){
-    if(!this.ctx){const C=root.AudioContext||root.webkitAudioContext;if(!C)return null;try{this.ctx=new C({latencyHint:'playback'})}catch{return null}}
+    if(!this.ctx){const C=root.AudioContext||root.webkitAudioContext;if(!C)return null;
+      for(const o of [{latencyHint:'playback',sampleRate:48000},{latencyHint:'playback'},undefined]){try{this.ctx=o?new C(o):new C();break}catch(e){this.ctxError=String(e?.message||e)}}
+      if(this.ctx)this.ctx.addEventListener?.('statechange',()=>this.emit())}
     return this.ctx;
   },
+  // Output mode: 'element' sends Web Audio through a MediaStream into a hidden <audio> element (Tesla only plays
+  // browser sound on the car speakers while a media element plays; audio-only elements aren't paused in Drive),
+  // 'direct' uses AudioContext.destination. Auto = element in Tesla's browser, direct elsewhere.
+  get outputMode(){const m=store.get('ant-audio-out','auto');return ['auto','element','direct'].includes(m)?m:'auto'},
+  set outputMode(m){store.set('ant-audio-out',m);this.emit()},
+  useElement(){const m=this.outputMode;return m==='element'||(m==='auto'&&isTesla())},
+  output(ctx){
+    if(!ctx)return null;
+    if(!this.useElement()||typeof ctx.createMediaStreamDestination!=='function'){this.sink={kind:'destination',reason:this.useElement()?'MediaStream output unsupported':this.outputMode==='direct'?'set to direct':'not Tesla'};return ctx.destination}
+    if(!this.msd||this.msdCtx!==ctx){
+      this.msd=ctx.createMediaStreamDestination();this.msdCtx=ctx;
+      if(!this.el){const a=doc.createElement('audio');a.setAttribute('playsinline','');a.autoplay=true;a.hidden=true;a.setAttribute('aria-hidden','true');
+        for(const ev of ['play','playing','pause','error'])a.addEventListener(ev,()=>{if(ev==='error')this.elError=String(a.error?.message||a.error?.code||'error');this.emit()});
+        doc.body.append(a);this.el=a}
+      this.el.srcObject=this.msd.stream;
+    }
+    this.sink={kind:'element',reason:this.outputMode==='element'?'set to media element':'Tesla browser'};
+    this.playSink();
+    return this.msd;
+  },
+  playSink(){const a=this.el;if(!a||!a.paused)return;try{const p=a.play();p?.then?.(()=>{this.elError=null;this.emit()},e=>{this.elError=e?.name||String(e);this.emit()})}catch(e){this.elError=String(e?.message||e)}},
+  sinkBlocked(){return !!(this.el&&this.sink?.kind==='element'&&this.el.paused)},
+  sinkInfo(){const a=this.el;return {...(this.sink||{kind:'none'}),mode:this.outputMode,...(this.sink?.kind==='element'&&a?{elementPaused:a.paused,elementMuted:a.muted,readyState:a.readyState,lastError:this.elError||null}:{}),contextSampleRate:this.ctx?.sampleRate||null,contextError:this.ctxError||null}},
   // Call only from inside a user gesture (tap, click, key).
   unlock(create){
     const ctx=create?this.context():this.ctx;
     if(ctx&&ctx.state!=='running'&&ctx.state!=='closed')try{ctx.resume().catch(()=>{})}catch{}
+    this.playSink();
     if(this.autoMuted){this.autoMuted=false;this.emit()}
   },
   setVolume(v){v=clamp01(Number(v)||0);store.set('ant-volume',String(v));if(v>0&&this.muted)store.set('ant-muted','0');this.autoMuted=false;this.emit()},
@@ -121,7 +149,7 @@ class MpegtsEngine extends VideoEngine{
   destroy(){try{this.player?.pause();this.player?.unload();this.player?.detachMediaElement();this.player?.destroy()}catch{}super.destroy()}
 }
 class CanvasWrap{
-  constructor(stage,video){this.name='canvas';this.video=video;this.inner=new root.AntCanvasEngine.CanvasEngine(stage,{live:true,audio:{context:()=>audio.context(),volume:audio.volume,muted:audio.silent}});this.handlers=[]}
+  constructor(stage,video){this.name='canvas';this.video=video;this.inner=new root.AntCanvasEngine.CanvasEngine(stage,{live:true,audio:{context:()=>audio.context(),output:c=>audio.output(c),sinkBlocked:()=>audio.sinkBlocked(),sinkInfo:()=>audio.sinkInfo(),volume:audio.volume,muted:audio.silent}});this.handlers=[]}
   get paused(){return this.inner.paused}get currentTime(){return this.inner.currentTime}get duration(){return Infinity}get videoHeight(){return this.inner.videoHeight}
   play(){return this.inner.play()}pause(){this.inner.pause()}setMuted(m){this.inner.setMuted(m)}setVolume(v){this.inner.setVolume(v)}seek(){}
   get audioBlocked(){return this.inner.audioBlocked}get audioIssue(){return this.inner.audioIssue}
@@ -129,8 +157,11 @@ class CanvasWrap{
     resetVideo(this.video);this.video.classList.add('ant-hidden');
     let t;const timeout=new Promise((_r,reject)=>{t=setTimeout(()=>reject(Error('No video after '+Math.round(ms/1000)+' seconds.')),ms)});
     // A busy gateway slot (429) is retried once after Retry-After: on a channel switch the old stream may still be closing.
-    const run=async()=>{try{return await this.inner.load(withClient(src.fmp4))}catch(e){
-      if(e?.status===429&&!this.retried&&!this.inner.destroyed){this.retried=true;this.inner.diag.errors.push('gateway busy (429), retrying once');await sleep(Math.min(5,e.retryAfter||2)*1000);if(this.inner.destroyed)throw Object.assign(Error('aborted'),{aborted:true});return this.inner.load(withClient(src.fmp4))}
+    // AAC is the default; ask the gateway for Opus only when this browser decodes Opus but not AAC.
+    let url=src.fmp4;try{if((await root.AntCanvasAudio?.requestCodec?.())==='opus')url+='&audio=opus'}catch{}
+    this.inner.diag.requestedAudio=/&audio=opus/.test(url)?'opus':'aac';
+    const run=async()=>{try{return await this.inner.load(withClient(url))}catch(e){
+      if(e?.status===429&&!this.retried&&!this.inner.destroyed){this.retried=true;this.inner.diag.errors.push('gateway busy (429), retrying once');await sleep(Math.min(5,e.retryAfter||2)*1000);if(this.inner.destroyed)throw Object.assign(Error('aborted'),{aborted:true});return this.inner.load(withClient(url))}
       throw e}};
     try{await Promise.race([run(),timeout])}finally{clearTimeout(t)}
   }
@@ -326,7 +357,7 @@ const api={
         await e.load(sources,name==='canvas'?25000:15000);
         if(my!==attempt){e.destroy();return}
         step.ok=true;step.ms=Date.now()-t0;run.chosen=name;run.result='playing';diag.emit();
-        const note=e.audioIssue?' · No sound: '+e.audioIssue:(audio.autoMuted||e.audioBlocked)?TAP_NOTE:'';
+        const note=e.audioIssue?' · No sound: '+e.audioIssue:(audio.autoMuted||e.audioBlocked)?TAP_NOTE:(audio.muted||audio.volume===0)?' · Sound is muted (speaker icon)':'';
         const after=errors.length?' (after '+errors.map(x=>x.name+': '+short(x.message)).join(' · ')+')':'';
         status('Now playing · '+ENGINE_LABELS[name]+after+forcedNote+note);applyAudio();
         e.on?.('audiostate',()=>{if(engine===e)applyAudio()});e.on?.('waiting',()=>status('Buffering live stream…'));e.on?.('playing',()=>status('Now playing · '+ENGINE_LABELS[name]));

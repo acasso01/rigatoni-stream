@@ -40,6 +40,8 @@ function openSheet(section){
   us.append(el('span',null,'US / English only'),box);sheet.append(us);
   const eng=el('label','sheet-row');const sel=el('select');for(const [v,l] of [['auto','Auto (recommended)'],['native','Native'],['hlsjs','HLS.js'],['mpegts','MPEG-TS'],['canvas','Canvas (WebCodecs)'],['legacy','Classic player']]){const o=el('option',null,l);o.value=v;sel.append(o)}
   sel.value=root.AntPlayer?.settings.engine||'auto';sel.onchange=()=>{if(root.AntPlayer)root.AntPlayer.settings.engine=sel.value};eng.append(el('span',null,'Player engine'),sel);sheet.append(eng);
+  const ao=el('label','sheet-row');const asel=el('select');for(const [v,l] of [['auto','Auto (Tesla: car speakers fix)'],['element','Media element (car speakers)'],['direct','Web Audio direct']]){const o=el('option',null,l);o.value=v;asel.append(o)}
+  asel.value=root.AntPlayer?.audio?.outputMode||'auto';asel.onchange=()=>{if(root.AntPlayer)root.AntPlayer.audio.outputMode=asel.value};ao.append(el('span',null,'Canvas audio output'),asel);sheet.append(ao);
   const dg=el('div','sheet-row');const db=el('button','btn ghost','Open');db.onclick=()=>{closeSheet();root.AntDiagnostics?.open()};dg.append(el('span',null,'Playback diagnostics'),db);sheet.append(dg);
   const all=(catsFor(section)||[]).filter(c=>!api().usOnly||api().isUsEnCategory(c));
   const tools=el('div','sheet-tools');const q=el('input','searchbar');q.type='search';q.placeholder='Filter categories…';

@@ -11,7 +11,7 @@ import {createDownloadManager} from './downloads.mjs';
 import {pathToFileURL} from 'node:url';
 import {xtreamQuery,sanitizeProviderJson,parseM3U,m3uKind,decodeShortEpg,parseXmltv,parseAllowList,hostAllowed,fmp4Arguments,tsArguments,createLiveTranscoder,trendingTitles} from './iptv.mjs';
 // Shown by /health and the web player's Diagnostics panel. Bump with gateway changes.
-export const GATEWAY_VERSION='2026.11.28-diagnostics';
+export const GATEWAY_VERSION='2026.11.28-audio';
 
 export function publicAddress(address) {
   if (isIP(address)===4) {
@@ -165,14 +165,14 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Content-Type-Options','nosniff');
     const requestOrigin=req.headers.origin;
     if(requestOrigin&&requestOrigin!==origin)return json(res,403,{error:'origin_not_allowed'});
-    if(requestOrigin){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','X-Ant-Video, X-Ant-Video-Reason, X-Ant-Source-Codec, X-Ant-Transcodes, X-Ant-Gateway, X-Ant-Replaced, Retry-After')}
+    if(requestOrigin){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','X-Ant-Video, X-Ant-Video-Reason, X-Ant-Audio, X-Ant-Source-Codec, X-Ant-Transcodes, X-Ant-Gateway, X-Ant-Replaced, Retry-After')}
     res.setHeader('Vary','Origin');
     if(requestOrigin===origin&&req.headers['access-control-request-private-network']==='true')res.setHeader('Access-Control-Allow-Private-Network','true');
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Methods','POST, GET, OPTIONS');res.setHeader('Access-Control-Allow-Headers','authorization, content-type, range');res.writeHead(204);res.end();return}
     clean();
     try {
       const path=new URL(req.url,'http://localhost').pathname;
-      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video'],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
+      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus'],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
       if(path==='/api/connect'&&req.method==='POST') {
         const auth=req.headers.authorization;
         if(!auth?.startsWith('Bearer ')||auth.length>8192)return json(res,401,{error:'sign_in_required'});
@@ -390,6 +390,8 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         if(!['relay','ts','fmp4'].includes(mode))return json(res,400,{error:'invalid_mode'});
         if(mode==='relay'){res.writeHead(307,{Location:'/media/'+id+'/'+key,'Cache-Control':'no-store'});res.end();return}
         const requested=q.get('video')||'auto';if(!['auto','copy','transcode'].includes(requested))return json(res,400,{error:'invalid_video_mode'});
+        // Canvas audio: AAC by default; Opus for browsers whose WebCodecs AudioDecoder has no AAC.
+        const audioCodec=q.get('audio')||'aac';if(!['aac','opus'].includes(audioCodec))return json(res,400,{error:'invalid_audio_mode'});
         const start=Number(q.get('t')||0),height=Number(q.get('q')||1080);
         if(!Number.isFinite(start)||start<0||start>86400*2||!Number.isFinite(height))return json(res,400,{error:'invalid_request'});
         const live=!(session.movieKeys?.has(key)||session.episodeKeys?.has(key));
@@ -423,7 +425,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
           }
           if(res.destroyed){slot.release();return}
           const s=transcoder.stats();
-          return void transcoder.start(fmp4Arguments(input,{video,start,live,height,hlsOptions}),res,'video/mp4',{owner,slot,headers:{...base,'X-Ant-Video':video,'X-Ant-Video-Reason':reason,...(sourceCodec?{'X-Ant-Source-Codec':sourceCodec}:{}),'X-Ant-Transcodes':(s.active+1)+'/'+s.max}});
+          return void transcoder.start(fmp4Arguments(input,{video,start,live,height,hlsOptions,audio:audioCodec}),res,'video/mp4',{owner,slot,headers:{...base,'X-Ant-Audio':audioCodec,'X-Ant-Video':video,'X-Ant-Video-Reason':reason,...(sourceCodec?{'X-Ant-Source-Codec':sourceCodec}:{}),'X-Ant-Transcodes':(s.active+1)+'/'+s.max}});
         }finally{slot.release()}
       }
       if(path.startsWith('/iptv/trending/')&&req.method==='GET'){

@@ -56,8 +56,9 @@ async function browserInfo(){
     audioContext:P?.audio?.ctx?.state||'not created yet',
     screen:(root.screen?.width||0)+'×'+(root.screen?.height||0)+' @'+(root.devicePixelRatio||1)+'x · window '+(root.innerWidth||0)+'×'+(root.innerHeight||0),
     canvasEngineReason:root.AntCanvasEngine?.supportReason?.()||'',
-    configs:[],aac:null,mseTypes:{}
+    configs:[],aac:null,mseTypes:{},audio:null,audioOutMode:P?.audio?.outputMode||'auto'
   };
+  try{out.audio=await root.AntCanvasAudio?.probe?.()}catch{}
   const MS=root.MediaSource||root.ManagedMediaSource;
   if(MS?.isTypeSupported)for(const [k,t] of [['H.264+AAC fMP4','video/mp4; codecs="avc1.640028,mp4a.40.2"'],['MPEG-TS (H.264)','video/mp2t; codecs="avc1.640028,mp4a.40.2"']])try{out.mseTypes[k]=MS.isTypeSupported(t)}catch{out.mseTypes[k]=false}
   if(out.videoDecoder&&out.secureContext){
@@ -113,6 +114,7 @@ function model(b,g){
     if(canvasSkip)sum.push(['warn','Canvas was skipped: '+canvasSkip.reason]);
     else if(canvasTry&&!canvasTry.ok&&canvasTry.error)sum.push(['bad','Canvas failed: '+canvasTry.error]);
     else if(run.chosen==='canvas')sum.push(['ok','Playing with Canvas.']);
+    if(run.chosen==='canvas'){const s2=liveStats(run);const A=s2?.audio;if(A?.path==='none')sum.push(['bad','Canvas has no sound: '+(A.reason||s2.audioIssue)]);else if(s2?.audioSink?.elementPaused||s2?.audioContext==='suspended')sum.push(['warn','Canvas sound is waiting for a tap (Tap for sound).']);else if(s2?.muted)sum.push(['warn','Sound is muted.']);else if(A?.path)sum.push([s2?.audioOut?.buffers?'ok':'warn','Canvas audio: '+A.path+(s2?.audioOut?.buffers?'':' — nothing played yet')])}
     if(run.forcedUnavailable)sum.push(['warn','Your engine choice ('+ENGINE[run.forcedUnavailable.name]+') can’t be used here: '+run.forcedUnavailable.reason]);
   }else sum.push(['note','No channel played yet on this page. Play a channel, then reopen Diagnostics.']);
   add('Summary',sum.map(([c,t])=>({k:'',v:t,c})));
@@ -142,10 +144,8 @@ function model(b,g){
     const dec=[];
     if(st&&st.requests){
       dec.push({k:'Video codec',v:st.video?st.video.codec+' '+st.video.width+'×'+st.video.height+' · decoder config '+(st.video.configSupported?'supported':'NOT supported')+(st.video.configError?' ('+st.video.configError+')':''):'not seen yet'});
-      dec.push({k:'Audio codec',v:st.audio?st.audio.codec+' '+(st.audio.sampleRate||'?')+' Hz '+(st.audio.channels||'?')+' ch · '+(st.audio.configSupported===false?'NOT supported':'supported'):'none'});
       dec.push({k:'Frames',v:'decoded '+st.decoded+' · drawn '+st.drawn+' · dropped '+st.dropped+' · queued '+st.queued+' · decode queue '+st.decodeQueue});
-      dec.push({k:'Decoders',v:'video '+st.videoDecoder+' · audio '+st.audioDecoder+' · audio packets '+st.audioDecoded});
-      dec.push({k:'Audio',v:'context '+st.audioContext+' · '+(st.muted?'muted':'volume '+Math.round(st.volume*100)+'%')+(st.audioIssue?' · issue: '+st.audioIssue:'')});
+      dec.push({k:'Decoders',v:'video '+st.videoDecoder+' · audio '+st.audioDecoder});
       dec.push({k:'Decoder errors',v:st.errors?.length?st.errors.join(' | '):'none',c:st.errors?.length?'antd-bad':'antd-ok'});
     }else if(st){
       dec.push({k:'Video',v:(st.videoWidth||0)+'×'+(st.videoHeight||0)+' · readyState '+st.readyState+' · network '+st.networkState});
@@ -154,6 +154,7 @@ function model(b,g){
       dec.push({k:'Audio',v:(st.muted?'muted':'volume '+Math.round((st.volume||0)*100)+'%')});
     }else dec.push({k:'',v:'No decoder information yet.'});
     add('Decoding',dec);
+    if(st&&st.requests)add('Audio',audioRows(st,b));
     if(d.history?.length>1)add('Earlier plays',d.history.slice(1).map(h=>({k:fmtTime(h.at),v:h.channel+' · '+(h.chosen?ENGINE[h.chosen]:h.result)+(h.attempts.filter(a=>a.error).length?' · '+h.attempts.filter(a=>a.error).map(a=>ENGINE[a.engine]+': '+a.error).join(' · '):'')})));
   }
   // Session
@@ -184,9 +185,30 @@ function model(b,g){
     ...b.configs.map(c=>({k:c.label+' ('+c.codec+')',v:c.supported===true?'supported':c.supported==='timeout'?'no answer (timeout)':'not supported'+(c.error?' · '+c.error:''),c:c.supported===true?'antd-ok':'antd-warn'})),
     {k:'AAC (mp4a.40.2) AudioDecoder',v:b.aac==null?'n/a':b.aac===true?'supported':b.aac==='timeout'?'no answer (timeout)':'not supported',c:b.aac===true?'antd-ok':'antd-warn'},
     {k:'Web Audio · AudioContext',v:yes(b.webAudio)+' · '+b.audioContext},
+    {k:'Canvas audio decoders',v:b.audio?'AAC '+yes(b.audio.aac)+' · Opus '+yes(b.audio.opus)+' · decodeAudioData(AAC) '+yes(b.audio.decodeAudioData):'n/a',c:b.audio&&(b.audio.aac||b.audio.opus||b.audio.decodeAudioData)?'antd-ok':'antd-warn'},
+    {k:'Audio output mode',v:b.audioOutMode+(b.tesla?' (Tesla: hidden <audio> element)':'')},
     {k:'OffscreenCanvas',v:yes(b.offscreenCanvas)+' (not needed)'},
     {k:'Screen',v:b.screen}]);
   return S;
+}
+// Canvas audio: codec, chosen path and why, decoder support, output sink, AudioContext, buffers played, last error.
+function audioRows(st,b){
+  const A=st.audio,o=st.audioOut,x=st.audioAdts,c=st.audioCtxInfo,k=st.audioSink,sup=A?.support||b.audio||{};const r=[];
+  const PATH={'webcodecs-aac':'WebCodecs AudioDecoder (AAC)','webcodecs-opus':'WebCodecs AudioDecoder (Opus)','decode-audio-data':'Web Audio decodeAudioData (AAC as ADTS)',none:'none — no sound'};
+  r.push({k:'Audio codec',v:A?A.codec+' '+(A.sampleRate||'?')+' Hz '+(A.channels||'?')+' ch'+(st.requestedAudio?' · asked gateway for '+st.requestedAudio:''):'no audio track in the stream',c:A?'':'antd-warn'});
+  if(A){
+    r.push({k:'Audio path',v:(PATH[A.path]||A.path||'not chosen yet')+(A.reason?' — '+A.reason:''),c:A.path==='none'?'antd-bad':A.path?'antd-ok':''});
+    r.push({k:'Decoder support',v:'AudioDecoder '+yes(sup.audioDecoder)+' · AAC '+yes(sup.aac)+' · Opus '+yes(sup.opus)+' · decodeAudioData(AAC) '+yes(sup.decodeAudioData)+(sup.errors?.length?' · '+sup.errors.join('; '):'')});
+    if(A.conversion)r.push({k:'PCM conversion',v:A.conversion,c:'antd-warn'});
+  }
+  r.push({k:'Output',v:k?(k.kind==='element'?'hidden <audio> element via MediaStream'+(k.elementPaused?' · PAUSED (tap for sound)':' · playing'):k.kind==='destination'?'AudioContext.destination':k.kind)+(k.reason?' ('+k.reason+')':'')+' · mode '+(k.mode||'auto')+(k.lastError?' · element error: '+k.lastError:''):'not created',c:k?.elementPaused?'antd-warn':''});
+  r.push({k:'AudioContext',v:c?c.state+' · '+c.sampleRate+' Hz'+(c.baseLatency!=null?' · base latency '+Math.round(c.baseLatency*1000)+' ms':'')+(c.outputLatency?' · output latency '+Math.round(c.outputLatency*1000)+' ms':''):'not created',c:c&&c.state!=='running'?'antd-warn':c?'antd-ok':''});
+  r.push({k:'Volume',v:(st.muted?'MUTED':'volume '+Math.round((st.volume??1)*100)+'%')+(st.gainValue!=null?' · gain '+Number(st.gainValue).toFixed(2):''),c:st.muted||st.volume===0?'antd-warn':''});
+  r.push({k:'Audio packets',v:'received '+(st.audioDecoded||0)+(x?' · decodeAudioData chunks '+x.decodedChunks+(x.errors?' · errors '+x.errors:''):'')});
+  r.push({k:'Played',v:o?o.buffers+' buffers · '+o.scheduledSec.toFixed(1)+' s scheduled · '+o.aheadSec.toFixed(2)+' s ahead · late '+o.late+' ('+o.lateSec.toFixed(1)+' s) · level '+(o.level?o.level.toFixed(3):'0 (silent)'):'nothing scheduled',c:o&&o.buffers?'antd-ok':'antd-warn'});
+  const last=A?.lastError||x?.lastError||o?.lastError||st.audioIssue;
+  r.push({k:'Last audio error',v:last||'none',c:last?'antd-bad':'antd-ok'});
+  return r;
 }
 function reportText(S){
   const lines=['Ant Streams playback diagnostics · '+new Date().toISOString(),''];
