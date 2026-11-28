@@ -145,22 +145,66 @@ export function tsArguments(input,{hlsOptions=[]}={}){
   return ['-nostdin','-v','error','-protocol_whitelist','http,tcp,crypto',...hlsOptions,'-rw_timeout','15000000','-fflags','+genpts+discardcorrupt','-i',src,'-map','0:v:0','-map','0:a:0?','-c','copy','-f','mpegts','pipe:1'];
 }
 // Live remux processes: bounded count, killed when the viewer goes away.
-export function createLiveTranscoder({spawn=nodeSpawn,maxJobs=2}={}){
-  const jobs=new Set();
+// With MAX_TRANSCODES=1 (a Pi 4) the single slot must never be held by a stream nobody watches:
+//  * a new request from the same owner (same browser tab, or same session for older pages) replaces its old stream;
+//  * responses whose socket already closed are reaped before counting;
+//  * a busy slot is waited on briefly (a channel switch races the old stream's close) before answering 429;
+//  * a stream that stops draining (viewer gone behind a proxy that keeps the socket open) is killed.
+// The 200 header is only sent once ffmpeg produces bytes, so a failed start becomes a JSON error the player can show.
+export function transcoderError(code,extra={}){return Object.assign(Error(code),extra)}
+export function sanitizeFfmpegError(text){
+  const lines=String(text||'').split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+  const last=lines.at(-1)||'';
+  return last.replace(/[a-z][a-z0-9+.-]*:\/\/\S+?(?=:?(\s|$))/gi,'<url>').replace(/\/(media|iptv\/stream)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+/g,'/$1/…').slice(0,200);
+}
+export function createLiveTranscoder({spawn=nodeSpawn,maxJobs=2,waitMs=4000,startMs=20000,stallMs=30000,now=Date.now}={}){
+  const jobs=new Set();let reserved=0;const waiters=[];
+  const capacity=()=>jobs.size+reserved<maxJobs;
+  const notify=()=>{while(waiters.length&&capacity()){reserved++;waiters.shift()()}};
+  const finish=job=>{if(!jobs.delete(job))return;clearTimeout(job.startTimer);clearInterval(job.stallTimer);try{job.child.kill('SIGKILL')}catch{};notify()};
+  const reap=()=>{for(const j of [...jobs])if(j.res.destroyed||j.res.socket?.destroyed)finish(j)};
+  const busy=()=>transcoderError('transcoder_busy',{status:429,max:maxJobs,active:jobs.size,retryAfter:2});
+  const preempt=owner=>{let n=0;if(owner)for(const j of [...jobs])if(j.owner===owner){j.preempted=true;finish(j);try{j.res.destroy()}catch{};n++}return n};
+  const slot=()=>{let open=true;return {release(){if(open){open=false;reserved--;notify()}},take(){if(!open)return false;open=false;reserved--;return true}}};
   return {
-    get size(){return jobs.size},
-    start(args,res,contentType){
-      if(jobs.size>=maxJobs)throw Error('transcoder_busy');
-      const child=spawn('ffmpeg',args,{stdio:['ignore','pipe','ignore']});jobs.add(child);
-      const end=()=>{if(jobs.delete(child)){try{child.kill('SIGKILL')}catch{}}};
-      child.on('error',()=>{end();if(!res.headersSent){res.writeHead(502,{'Content-Type':'application/json'});res.end('{"error":"transcoder_unavailable"}')}else res.destroy()});
-      child.on('exit',()=>{jobs.delete(child);if(!res.writableEnded)res.end()});
-      res.on('close',end);
-      res.writeHead(200,{'Content-Type':contentType,'Cache-Control':'no-store','X-Accel-Buffering':'no'});
-      child.stdout.pipe(res);
+    get size(){return jobs.size},get max(){return maxJobs},
+    stats(){reap();return {max:maxJobs,active:jobs.size,waiting:waiters.length}},
+    // Reserve a slot. Replaces the owner's previous stream, then waits up to waitMs for a free slot.
+    async acquire(owner,{signal}={}){
+      reap();const replaced=preempt(owner);
+      if(capacity()){reserved++;return Object.assign(slot(),{replaced})}
+      await new Promise((resolve,reject)=>{
+        const w=()=>{clearTimeout(t);signal?.removeEventListener?.('abort',ab);resolve()};
+        const drop=()=>{const i=waiters.indexOf(w);if(i>=0)waiters.splice(i,1)};
+        const ab=()=>{drop();clearTimeout(t);reject(transcoderError('client_gone'))};
+        const t=setTimeout(()=>{drop();signal?.removeEventListener?.('abort',ab);reap();if(capacity()){reserved++;resolve()}else reject(busy())},waitMs);
+        signal?.addEventListener?.('abort',ab);waiters.push(w);
+      });
+      return Object.assign(slot(),{replaced,waited:true});
+    },
+    start(args,res,contentType,{owner='',headers={},slot:held=null}={}){
+      if(!(held&&held.take())){reap();if(!capacity())throw busy()}
+      const child=spawn('ffmpeg',args,{stdio:['ignore','pipe','pipe']});
+      const job={child,res,owner,stderr:'',lastDrain:now(),first:true};jobs.add(job);
+      child.stderr?.on('data',d=>{job.stderr=(job.stderr+d).slice(-4000)});
+      const fail=(status,code)=>{
+        if(!res.headersSent&&!res.destroyed){const detail=sanitizeFfmpegError(job.stderr);res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',...headers});res.end(JSON.stringify({error:code,...(detail?{detail}:{})}))}
+        else try{res.destroy()}catch{}
+        finish(job);
+      };
+      child.on('error',()=>fail(502,'transcoder_unavailable'));
+      child.stdout.on('data',chunk=>{
+        if(job.first){job.first=false;clearTimeout(job.startTimer);if(res.destroyed)return finish(job);res.writeHead(200,{'Content-Type':contentType,'Cache-Control':'no-store','X-Accel-Buffering':'no',...headers})}
+        if(!res.write(chunk)){child.stdout.pause();res.once('drain',()=>{job.lastDrain=now();child.stdout.resume()})}else job.lastDrain=now();
+      });
+      child.on('exit',()=>{if(job.first&&!job.preempted)fail(502,'transcoder_failed');else{if(!res.writableEnded)try{res.end()}catch{};finish(job)}});
+      job.startTimer=setTimeout(()=>{if(job.first)fail(504,'transcoder_no_output')},startMs);
+      job.stallTimer=setInterval(()=>{if(!job.first&&res.writableNeedDrain&&now()-job.lastDrain>stallMs){try{res.destroy()}catch{};finish(job)}},Math.min(5000,stallMs));
+      job.stallTimer.unref?.();job.startTimer.unref?.();
+      res.on('close',()=>finish(job));
       return child;
     },
-    close(){for(const child of jobs){try{child.kill('SIGKILL')}catch{}}jobs.clear()}
+    close(){for(const job of [...jobs])finish(job);jobs.clear()}
   };
 }
 

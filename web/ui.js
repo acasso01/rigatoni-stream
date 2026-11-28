@@ -40,6 +40,7 @@ function openSheet(section){
   us.append(el('span',null,'US / English only'),box);sheet.append(us);
   const eng=el('label','sheet-row');const sel=el('select');for(const [v,l] of [['auto','Auto (recommended)'],['native','Native'],['hlsjs','HLS.js'],['mpegts','MPEG-TS'],['canvas','Canvas (WebCodecs)'],['legacy','Classic player']]){const o=el('option',null,l);o.value=v;sel.append(o)}
   sel.value=root.AntPlayer?.settings.engine||'auto';sel.onchange=()=>{if(root.AntPlayer)root.AntPlayer.settings.engine=sel.value};eng.append(el('span',null,'Player engine'),sel);sheet.append(eng);
+  const dg=el('div','sheet-row');const db=el('button','btn ghost','Open');db.onclick=()=>{closeSheet();root.AntDiagnostics?.open()};dg.append(el('span',null,'Playback diagnostics'),db);sheet.append(dg);
   const all=(catsFor(section)||[]).filter(c=>!api().usOnly||api().isUsEnCategory(c));
   const tools=el('div','sheet-tools');const q=el('input','searchbar');q.type='search';q.placeholder='Filter categories…';
   const showAll=el('button','btn ghost','Show all'),hideAll=el('button','btn ghost','Hide all');tools.append(q,showAll,hideAll);sheet.append(tools);
