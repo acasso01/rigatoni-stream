@@ -10,6 +10,8 @@ import {createRemuxManager} from './remux.mjs';
 import {createDownloadManager} from './downloads.mjs';
 import {pathToFileURL} from 'node:url';
 import {xtreamQuery,sanitizeProviderJson,parseM3U,m3uKind,decodeShortEpg,parseXmltv,parseAllowList,hostAllowed,fmp4Arguments,tsArguments,createLiveTranscoder,trendingTitles} from './iptv.mjs';
+// Shown by /health and the web player's Diagnostics panel. Bump with gateway changes.
+export const GATEWAY_VERSION='2026.11.28-diagnostics';
 
 export function publicAddress(address) {
   if (isIP(address)===4) {
@@ -136,21 +138,25 @@ export async function probeMedia(url) {
   const container=/^[a-z0-9_,]+$/.test(parsed.format?.format_name||'')?parsed.format.format_name.slice(0,100):'unknown';
   return {streams,container};
 }
-export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.github.io',fetchVault=fetch,upstream=providerRequest,probe=probeMedia,now=Date.now,maxSessions=20,moviesDir=process.env.MOVIES_PATH||'',tvDir=process.env.TV_PATH||'',downloadStatfs,tmdbKey=process.env.TMDB_API_KEY||'',tmdbFetch=fetch,allowedHosts=process.env.IPTV_ALLOWED_HOSTS||'',spawnFn,maxTranscodes=Number(process.env.MAX_TRANSCODES||2)}={}) {
+export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.github.io',fetchVault=fetch,upstream=providerRequest,probe=probeMedia,now=Date.now,maxSessions=20,moviesDir=process.env.MOVIES_PATH||'',tvDir=process.env.TV_PATH||'',downloadStatfs,tmdbKey=process.env.TMDB_API_KEY||'',tmdbFetch=fetch,allowedHosts=process.env.IPTV_ALLOWED_HOSTS||'',spawnFn,maxTranscodes=Number(process.env.MAX_TRANSCODES||2),transcodeWaitMs=Number(process.env.TRANSCODE_WAIT_MS||4000),allowTranscode=process.env.ALLOW_TRANSCODE!=='0',probeFailVideo=process.env.FMP4_PROBE_FAIL==='transcode'?'transcode':'copy',commit=process.env.GATEWAY_COMMIT||''}={}) {
   const sessions=new Map();
   const allowList=parseAllowList(allowedHosts);
-  const transcoder=createLiveTranscoder({...(spawnFn?{spawn:spawnFn}:{}),maxJobs:maxTranscodes});
+  const transcoder=createLiveTranscoder({...(spawnFn?{spawn:spawnFn}:{}),maxJobs:maxTranscodes,waitMs:transcodeWaitMs});
   const trendingCache=new Map();
   const remux=createRemuxManager({options:supportedProbeOptions,now});
   const downloads=createDownloadManager({upstream,moviesDir,tvDir,now,statfsFn:downloadStatfs});
-  let probing=false;
-  const inspection=async(session,key,input)=>{
+  let probing=false,currentProbe=null;
+  // wait:true (canvas fMP4 "auto") waits for another channel's format check instead of failing with probe_busy.
+  const inspection=async(session,key,input,{wait=false,waitMs=25000}={})=>{
     if(session.inspections?.has(key))return session.inspections.get(key);
     if(session.pendingInspections?.has(key))return session.pendingInspections.get(key);
+    if(probing&&wait){const deadline=Date.now()+waitMs;while(probing&&Date.now()<deadline)await Promise.race([Promise.resolve(currentProbe).catch(()=>{}),new Promise(r=>setTimeout(r,250))]);
+      if(session.inspections?.has(key))return session.inspections.get(key);
+      if(session.pendingInspections?.has(key))return session.pendingInspections.get(key);}
     if(probing)throw Error('probe_busy');probing=true;
     session.pendingInspections??=new Map();
     const pending=Promise.resolve().then(()=>probe(input)).then(result=>{session.inspections??=new Map();if(session.inspections.size<20)session.inspections.set(key,result);return result}).finally(()=>{probing=false;session.pendingInspections.delete(key)});
-    session.pendingInspections.set(key,pending);
+    session.pendingInspections.set(key,pending);currentProbe=pending;
     return pending;
   };
   const clean=()=>{for(const [id,s] of sessions)if(s.expires<=now()){sessions.delete(id);for(const key of s.compatibleKeys||[])void remux.stop(id+'/'+key)}};
@@ -159,14 +165,14 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Content-Type-Options','nosniff');
     const requestOrigin=req.headers.origin;
     if(requestOrigin&&requestOrigin!==origin)return json(res,403,{error:'origin_not_allowed'});
-    if(requestOrigin)res.setHeader('Access-Control-Allow-Origin',origin);
+    if(requestOrigin){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','X-Ant-Video, X-Ant-Video-Reason, X-Ant-Source-Codec, X-Ant-Transcodes, X-Ant-Gateway, X-Ant-Replaced, Retry-After')}
     res.setHeader('Vary','Origin');
     if(requestOrigin===origin&&req.headers['access-control-request-private-network']==='true')res.setHeader('Access-Control-Allow-Private-Network','true');
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Methods','POST, GET, OPTIONS');res.setHeader('Access-Control-Allow-Headers','authorization, content-type, range');res.writeHead(204);res.end();return}
     clean();
     try {
       const path=new URL(req.url,'http://localhost').pathname;
-      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey});
+      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video'],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
       if(path==='/api/connect'&&req.method==='POST') {
         const auth=req.headers.authorization;
         if(!auth?.startsWith('Bearer ')||auth.length>8192)return json(res,401,{error:'sign_in_required'});
@@ -389,13 +395,36 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         const live=!(session.movieKeys?.has(key)||session.episodeKeys?.has(key));
         const input='http://127.0.0.1:'+server.address().port+'/media/'+id+'/'+key;
         const hlsOptions=live?await supportedProbeOptions().catch(()=>[]):[];
-        if(mode==='ts')return void transcoder.start(tsArguments(input,{hlsOptions}),res,'video/mp2t');
-        let video=requested;
-        if(video==='auto'){
-          // H.264 (and HEVC when the browser says it can decode it) is copied; anything else is converted.
-          try{const info=await inspection(session,key,input);const codec=info.streams.find(s=>s.type==='video')?.codec;video=codec==='h264'||codec==='hevc'&&q.get('hevc')==='1'?'copy':'transcode'}catch{video='transcode'}
+        // One slot per viewer: a new request from the same tab (cid) or session replaces its old stream first,
+        // which also frees the provider connection before the format check below.
+        const cid=q.get('cid');const owner=cid&&/^[A-Za-z0-9_-]{6,40}$/.test(cid)?'c:'+cid:'s:'+id;
+        const gone=new AbortController();res.on('close',()=>gone.abort());
+        let slot;
+        try{slot=await transcoder.acquire(owner,{signal:gone.signal})}
+        catch(error){
+          if(error.message==='client_gone')return;
+          if(error.message==='transcoder_busy'){res.setHeader('Retry-After',String(error.retryAfter||2));res.setHeader('X-Ant-Transcodes',error.active+'/'+error.max);return json(res,429,{error:'transcoder_busy',max:error.max,active:error.active,retry_after:error.retryAfter||2})}
+          throw error;
         }
-        return void transcoder.start(fmp4Arguments(input,{video,start,live,height,hlsOptions}),res,'video/mp4');
+        try{
+          const base={'X-Ant-Gateway':GATEWAY_VERSION,...(slot.replaced?{'X-Ant-Replaced':String(slot.replaced)}:{})};
+          if(mode==='ts'){const s=transcoder.stats();return void transcoder.start(tsArguments(input,{hlsOptions}),res,'video/mp2t',{owner,slot,headers:{...base,'X-Ant-Video':'copy','X-Ant-Video-Reason':'ts-copy','X-Ant-Transcodes':(s.active+1)+'/'+s.max}})}
+          let video=requested,reason=requested==='auto'?'':'requested',sourceCodec='';
+          if(video==='auto'){
+            // H.264 (and HEVC when the browser says it can decode it) is copied; anything else is converted.
+            // A failed or slow format check copies by default: a Pi 4 cannot convert 1080p in real time.
+            try{const info=await inspection(session,key,input,{wait:true});const v=info.streams.find(s=>s.type==='video');sourceCodec=v?.codec||'';
+              const tenBit=/10|12/.test(v?.pixel_format||'');
+              if(sourceCodec==='h264'&&!tenBit){video='copy';reason='h264'}
+              else if(sourceCodec==='hevc'&&q.get('hevc')==='1'){video='copy';reason='hevc'}
+              else{video='transcode';reason=sourceCodec==='h264'?'h264-high-bit-depth':'codec-'+(sourceCodec||'unknown')}
+            }catch(error){video=probeFailVideo;reason='probe-failed:'+(String(error?.message||'').replace(/[^a-z0-9_]/gi,'').slice(0,40)||'error')}
+            if(video==='transcode'&&!allowTranscode){video='copy';reason+='+transcode-disabled'}
+          }
+          if(res.destroyed){slot.release();return}
+          const s=transcoder.stats();
+          return void transcoder.start(fmp4Arguments(input,{video,start,live,height,hlsOptions}),res,'video/mp4',{owner,slot,headers:{...base,'X-Ant-Video':video,'X-Ant-Video-Reason':reason,...(sourceCodec?{'X-Ant-Source-Codec':sourceCodec}:{}),'X-Ant-Transcodes':(s.active+1)+'/'+s.max}});
+        }finally{slot.release()}
       }
       if(path.startsWith('/iptv/trending/')&&req.method==='GET'){
         const match=path.match(/^\/iptv\/trending\/([A-Za-z0-9_-]+)$/),session=match&&sessions.get(match[1]);

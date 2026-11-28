@@ -40,6 +40,33 @@ Optional settings in `compose.yaml`: `TMDB_API_KEY`, `IPTV_ALLOWED_HOSTS`
 addresses are always refused) and `MAX_TRANSCODES` (default 2; each live
 transcode is roughly one Pi CPU core, while stream copy is light).
 
+### Live stream slots and diagnostics (2026.11.28-diagnostics)
+
+`MAX_TRANSCODES` counts live ffmpeg streams (Canvas fMP4 and MPEG-TS). With `MAX_TRANSCODES=1`
+(recommended on a Raspberry Pi 4) the gateway now:
+
+- replaces a viewer's previous stream when the same browser tab (`cid` query parameter) or, for
+  older pages, the same session starts a new one — a channel switch or engine retry no longer races
+  the old stream's close and gets `429`;
+- reaps streams whose viewer already disconnected, waits up to `TRANSCODE_WAIT_MS` (default 4000)
+  for a busy slot, then answers `429 {"error":"transcoder_busy","max":1,"active":1,"retry_after":2}`
+  with `Retry-After`;
+- drops a viewer that stops reading for 30 s (a proxy such as Tailscale Funnel can keep a dead
+  connection open);
+- sends the `200` only once ffmpeg produces bytes, so a failed start is a JSON error
+  (`transcoder_failed` with a scrubbed ffmpeg reason, or `transcoder_no_output` after 20 s).
+
+fMP4 `video=auto` waits for another channel's format check instead of converting, copies when the
+check fails (`FMP4_PROBE_FAIL=transcode` restores the old behaviour) and `ALLOW_TRANSCODE=0` never
+runs libx264. Stream responses carry `X-Ant-Video: copy|transcode`, `X-Ant-Video-Reason`,
+`X-Ant-Source-Codec`, `X-Ant-Transcodes: active/max` and `X-Ant-Gateway` (exposed to the page via
+CORS). `/health` adds `version`, `features`, `transcodes {max,active,waiting}`, `transcode` and an
+optional `commit` (set `GATEWAY_COMMIT`). All of these are optional environment variables with
+defaults in code, so `compose.yaml` does not need editing.
+
+The web player's **Playback diagnostics** panel (ⓘ chip in the player, engine menu, Settings, or
+`xtream.html#diagnostics`) shows all of this next to the browser's WebCodecs/MSE support.
+
 Rebuild once to enable it:
 
 ```bash

@@ -28,6 +28,14 @@ const store={get(k,d){try{const v=root.localStorage.getItem(k);return v==null?d:
 const settings={get engine(){return store.get('ant-engine','auto')},set engine(v){store.set('ant-engine',v)}};
 const hasMSE=()=>!!(root.MediaSource||root.ManagedMediaSource);
 const isTesla=()=>/Tesla\//.test(root.navigator?.userAgent||'')||!!doc?.body?.classList.contains('tesla-lite');
+// One id per open page. The gateway uses it to replace this tab's previous live stream instead of
+// counting it against MAX_TRANSCODES (a Pi 4 with MAX_TRANSCODES=1 otherwise races the old stream's close).
+const CID=(()=>{try{const a=new Uint8Array(9);root.crypto.getRandomValues(a);return Array.from(a,b=>b.toString(16).padStart(2,'0')).join('')}catch{return Math.random().toString(36).slice(2,14)}})();
+const withClient=u=>u?u+(u.includes('?')?'&':'?')+'cid='+CID:u;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// ---------- diagnostics state (read by web/diagnostics.js) ----------
+const diag={current:null,history:[],listeners:new Set(),
+  on(f){this.listeners.add(f);return()=>this.listeners.delete(f)},emit(){for(const f of this.listeners)try{f()}catch{}}};
 
 // ---------- audio: one volume/mute state for every engine ----------
 // Volume and mute persist. Browsers (Tesla's Chromium included) block sound until the page gets a tap,
@@ -79,6 +87,9 @@ class VideoEngine{
     v.play().catch(e=>{if(e?.name==='NotAllowedError'&&!v.muted&&!this.abort.signal.aborted){audio.autoMuted=true;audio.applyTo(v);audio.emit();v.play().catch(()=>{})}});
     return p;
   }
+  stats(){const v=this.video;let q=null;try{q=v.getVideoPlaybackQuality?.()}catch{}
+    return {videoWidth:v.videoWidth,videoHeight:v.videoHeight,readyState:v.readyState,networkState:v.networkState,paused:v.paused,muted:v.muted,volume:v.volume,
+      mediaError:v.error?('code '+v.error.code+(v.error.message?' · '+v.error.message:'')):null,...(q?{framesDecoded:q.totalVideoFrames,framesDropped:q.droppedVideoFrames}:{})}}
   destroy(){this.abort.abort();resetVideo(this.video)}
 }
 class NativeEngine extends VideoEngine{
@@ -102,7 +113,7 @@ class MpegtsEngine extends VideoEngine{
   async load(src,ms){
     const mpegts=await loadLib('mpegts');
     if(!mpegts.isSupported()||!mpegts.getFeatureList().mseLivePlayback)throw Error('MPEG-TS playback is not supported here');
-    const p=this.player=mpegts.createPlayer({type:'mpegts',isLive:true,url:src.ts},{enableWorker:true,lazyLoad:false,liveBufferLatencyChasing:true,liveBufferLatencyMaxLatency:6,liveBufferLatencyMinRemain:1.5,autoCleanupSourceBuffer:true});
+    const p=this.player=mpegts.createPlayer({type:'mpegts',isLive:true,url:withClient(src.ts)},{enableWorker:true,lazyLoad:false,liveBufferLatencyChasing:true,liveBufferLatencyMaxLatency:6,liveBufferLatencyMinRemain:1.5,autoCleanupSourceBuffer:true});
     const fatal=new Promise((_r,reject)=>p.on(mpegts.Events.ERROR,(type,detail)=>reject(Error('mpegts.js: '+type+' '+(detail||'')))));
     p.attachMediaElement(this.video);p.load();
     return Promise.race([this.start(ms),fatal]);
@@ -117,30 +128,47 @@ class CanvasWrap{
   async load(src,ms){
     resetVideo(this.video);this.video.classList.add('ant-hidden');
     let t;const timeout=new Promise((_r,reject)=>{t=setTimeout(()=>reject(Error('No video after '+Math.round(ms/1000)+' seconds.')),ms)});
-    try{await Promise.race([this.inner.load(src.fmp4),timeout])}finally{clearTimeout(t)}
+    // A busy gateway slot (429) is retried once after Retry-After: on a channel switch the old stream may still be closing.
+    const run=async()=>{try{return await this.inner.load(withClient(src.fmp4))}catch(e){
+      if(e?.status===429&&!this.retried&&!this.inner.destroyed){this.retried=true;this.inner.diag.errors.push('gateway busy (429), retrying once');await sleep(Math.min(5,e.retryAfter||2)*1000);if(this.inner.destroyed)throw Object.assign(Error('aborted'),{aborted:true});return this.inner.load(withClient(src.fmp4))}
+      throw e}};
+    try{await Promise.race([run(),timeout])}finally{clearTimeout(t)}
   }
+  stats(){return this.inner.stats()}
   on(e,f){this.inner.on(e,f)}
   destroy(){this.inner.destroy();this.video.classList.remove('ant-hidden')}
 }
 
 // ---------- ladder ----------
-function ladder({video,sources,forced=settings.engine,tesla=isTesla()}){
-  const can={
-    native:!!sources.hls&&!!video.canPlayType?.('application/vnd.apple.mpegurl'),
-    hlsjs:!!sources.hls&&hasMSE(),
-    mpegts:!!sources.ts&&hasMSE(),
-    canvas:!!sources.fmp4&&!!root.AntCanvasEngine?.supported()
-  };
-  const base=tesla?['canvas','native','hlsjs','mpegts']:['native','hlsjs','mpegts','canvas'];
-  const order=forced&&forced!=='auto'&&can[forced]?[forced,...base.filter(x=>x!==forced)]:base;
-  return order.filter(x=>can[x]);
+// Why each engine can't be used for these sources ('' = usable). Shown in Diagnostics and the engine menu.
+const MSE_MISSING='this browser has no Media Source Extensions (MSE / ManagedMediaSource)';
+function engineAvailability({video,sources}){
+  const why={native:'',hlsjs:'',mpegts:'',canvas:''};
+  if(!sources.hls)why.native=why.hlsjs='this channel has no HLS address';
+  else{if(!video?.canPlayType?.('application/vnd.apple.mpegurl'))why.native='this browser has no built-in HLS player';if(!hasMSE())why.hlsjs=MSE_MISSING}
+  const noSession=sources.why||'no gateway IPTV session';
+  if(!sources.ts)why.mpegts=noSession;else if(!hasMSE())why.mpegts=MSE_MISSING;
+  if(!sources.fmp4)why.canvas=noSession;else why.canvas=root.AntCanvasEngine?root.AntCanvasEngine.supportReason():'the canvas engine script did not load';
+  return why;
 }
+function ladderInfo({video,sources,forced=settings.engine,tesla=isTesla()}){
+  const why=engineAvailability({video,sources});
+  const base=tesla?['canvas','native','hlsjs','mpegts']:['native','hlsjs','mpegts','canvas'];
+  const chosen=forced&&forced!=='auto'&&base.includes(forced)?forced:null;
+  const order=(chosen&&!why[chosen]?[chosen,...base.filter(x=>x!==chosen)]:base).filter(x=>!why[x]);
+  return {order,base,tesla,preference:forced||'auto',skipped:base.filter(x=>why[x]).map(name=>({name,reason:why[name]})),
+    forcedUnavailable:chosen&&why[chosen]?{name:chosen,reason:why[chosen]}:null};
+}
+function ladder(o){return ladderInfo(o).order}
 function sourcesFor(url,iptv,hevc){
-  const out={hls:url};
+  const out={hls:url};let why='';
   if(iptv&&iptv.origin&&iptv.id){
     const m=String(url).match(/\/media\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
     if(m&&m[1]===iptv.id){const base=iptv.origin+'/iptv/stream/'+m[1]+'/'+m[2];out.ts=base+'?mode=ts';out.fmp4=base+'?mode=fmp4&video=auto'+(hevc?'&hevc=1':'')}
-  }
+    else why='this channel is not from the current gateway session (reconnect)';
+  }else why=(iptv&&iptv.origin)||diag.session?.via==='gateway'?'the gateway did not start an IPTV session (its /api/connect sent no iptv_session; rebuild the Pi)':'not connected through the Pi gateway (no IPTV session)';
+  // Not enumerable: callers and tests see only the addresses.
+  if(why)Object.defineProperty(out,'why',{value:why,enumerable:false});
   return out;
 }
 
@@ -164,6 +192,7 @@ const ICON={play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13
   back10:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2L7 6l5 4V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z" fill="currentColor"/><text x="12" y="16.5" font-size="6.5" text-anchor="middle" fill="currentColor" font-family="sans-serif" font-weight="700">10</text></svg>',
   fwd10:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2l5 4-5 4V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z" fill="currentColor"/><text x="12" y="16.5" font-size="6.5" text-anchor="middle" fill="currentColor" font-family="sans-serif" font-weight="700">10</text></svg>',
   vol:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z" fill="currentColor"/></svg>',
+  info:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M11 10.5h2V17h-2zM11 7h2v2h-2z" fill="currentColor"/></svg>',
   mute:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zm12 0 5 6m0-6-5 6" stroke="currentColor" stroke-width="2" fill="currentColor"/></svg>'};
 function media(){return engine||ui.video}
 function init(){
@@ -185,7 +214,9 @@ function init(){
   ui.mute=el('button','ant-chip ant-icon','');ui.mute.innerHTML=ICON.vol;ui.mute.setAttribute('aria-label','Mute');
   ui.vol=el('input','ant-vol');ui.vol.type='range';ui.vol.min='0';ui.vol.max='100';ui.vol.step='1';ui.vol.setAttribute('aria-label','Volume');
   ui.volwrap=el('div','ant-volwrap');ui.volwrap.append(ui.mute,ui.vol);
-  ui.chips.append(ui.sound,ui.quality,ui.engine,ui.volwrap);
+  ui.info=el('button','ant-chip ant-icon ant-info','');ui.info.innerHTML=ICON.info;ui.info.setAttribute('aria-label','Playback diagnostics');ui.info.title='Playback diagnostics';
+  ui.info.onclick=e=>{e.stopPropagation();openDiagnostics()};
+  ui.chips.append(ui.sound,ui.quality,ui.engine,ui.info,ui.volwrap);
   ui.bottom.append(ui.time,ui.seek,ui.dur,ui.live,ui.chips);
   stage.append(ui.center,ui.bottom);
   ui.toggle.onclick=e=>{e.stopPropagation();togglePlay()};
@@ -249,15 +280,21 @@ function resume(){
 function openEngineMenu(){
   const menu=el('div','ant-menu');menu.setAttribute('role','menu');
   const opts=[['auto','Auto (recommended)'],['native','Native'],['hlsjs','HLS.js'],['mpegts','MPEG-TS'],['canvas','Canvas (WebCodecs)']];
-  for(const [v,label] of opts){const b=el('button',settings.engine===v?'active':'',label);b.onclick=e=>{e.stopPropagation();settings.engine=v;menu.remove();if(current&&isLive&&ui.retry)ui.retry()};menu.append(b)}
+  // Engines that can't run here say why instead of being silently skipped.
+  const why=ui.sources?engineAvailability({video:ui.video,sources:ui.sources}):{};
+  for(const [v,label] of opts){const b=el('button',settings.engine===v?'active':'');b.append(el('span',null,label));
+    if(why[v]){b.classList.add('ant-unavail');b.append(el('small',null,'Unavailable: '+why[v]))}
+    b.onclick=e=>{e.stopPropagation();settings.engine=v;menu.remove();if(why[v])status(ENGINE_LABELS[v]+' can’t be used here: '+why[v]+'. Open Diagnostics for details.');if(current&&isLive&&ui.retry)ui.retry()};menu.append(b)}
+  const d=el('button','ant-menu-diag','Playback diagnostics…');d.onclick=e=>{e.stopPropagation();menu.remove();openDiagnostics()};menu.append(d);
   const close=()=>{menu.remove();doc.removeEventListener('click',close,true)};setTimeout(()=>doc.addEventListener('click',close,true));
   ui.stage.append(menu);
 }
+function openDiagnostics(){if(root.AntDiagnostics)root.AntDiagnostics.open();else status('Diagnostics did not load. Reload the page.')}
 function status(text){const s=doc.getElementById('playstatus');if(s)s.textContent=text}
 
 // ---------- public API ----------
 const api={
-  settings,ladder,sourcesFor,loadLib,ENGINE_LABELS,saveProgress,audio,
+  settings,ladder,ladderInfo,engineAvailability,sourcesFor,loadLib,ENGINE_LABELS,saveProgress,audio,diag,CID,withClient,isTesla,hasMSE,
   __test:{VideoEngine,CanvasWrap},get engine(){return engine},
   progress(){return readJSON(PROGRESS_KEY,{})},recentLive(){return readJSON(RECENT_KEY,[])},
   handles(){return settings.engine!=='legacy'},
@@ -269,32 +306,46 @@ const api={
     legacy?.stop?.();api.track(c);rememberLive(c);
     const watch=doc.getElementById('watch');watch?.classList.remove('hide');
     const title=doc.getElementById('playing');if(title)title.textContent=(root.AntTitles?.clean(c.name)||c.name||'Live TV');
-    const sources=sourcesFor(url,iptv,hevc);const order=ladder({video:ui.video,sources});
+    const sources=sourcesFor(url,iptv,hevc);const info=ladderInfo({video:ui.video,sources});const order=info.order;ui.sources=sources;
     const my=++attempt;const errors=[];
     ui.retry=()=>api.playLive({c,url,iptv,legacy,hevc});
+    // Diagnostics record for this play: ladder, skipped engines, each attempt with its error/HTTP status/timing.
+    const run={channel:(root.AntTitles?.clean(c.name)||c.name||'Live TV'),at:Date.now(),preference:info.preference,tesla:info.tesla,ladder:info.base,order,skipped:info.skipped,
+      forcedUnavailable:info.forcedUnavailable,hevc:!!hevc,sources:{hls:!!sources.hls,ts:!!sources.ts,fmp4:!!sources.fmp4,...(sources.why?{why:sources.why}:{})},attempts:[],chosen:null,result:'connecting'};
+    diag.current=run;diag.history.unshift(run);diag.history.length=Math.min(diag.history.length,5);diag.emit();
+    const forcedNote=info.forcedUnavailable?' · '+ENGINE_LABELS[info.forcedUnavailable.name]+' can’t be used here: '+info.forcedUnavailable.reason:'';
+    const short=t=>String(t).length>90?String(t).slice(0,88)+'…':String(t);
     for(const name of order){
       if(my!==attempt)return;
-      status('Connecting with '+ENGINE_LABELS[name]+'…');ui.mode=ENGINE_LABELS[name];sync();
+      status('Connecting with '+ENGINE_LABELS[name]+'…'+forcedNote);ui.mode=ENGINE_LABELS[name];sync();
       const e=name==='native'?new NativeEngine(ui.video):name==='hlsjs'?new HlsEngine(ui.video):name==='mpegts'?new MpegtsEngine(ui.video):new CanvasWrap(ui.stage,ui.video);
       engine=e;applyAudio();
+      const step={engine:name,started:Date.now(),ms:null,ok:false,error:null};run.attempts.push(step);run.live=e;diag.emit();
+      const t0=Date.now();
       try{
         await e.load(sources,name==='canvas'?25000:15000);
         if(my!==attempt){e.destroy();return}
+        step.ok=true;step.ms=Date.now()-t0;run.chosen=name;run.result='playing';diag.emit();
         const note=e.audioIssue?' · No sound: '+e.audioIssue:(audio.autoMuted||e.audioBlocked)?TAP_NOTE:'';
-        status('Now playing · '+ENGINE_LABELS[name]+(errors.length?' (after '+errors.map(x=>x.name).join(', ')+')':'')+note);applyAudio();
+        const after=errors.length?' (after '+errors.map(x=>x.name+': '+short(x.message)).join(' · ')+')':'';
+        status('Now playing · '+ENGINE_LABELS[name]+after+forcedNote+note);applyAudio();
         e.on?.('audiostate',()=>{if(engine===e)applyAudio()});e.on?.('waiting',()=>status('Buffering live stream…'));e.on?.('playing',()=>status('Now playing · '+ENGINE_LABELS[name]));
-        e.on?.('error',()=>{if(my===attempt&&engine===e)status('Playback stopped · '+ENGINE_LABELS[name]+'. Tap the engine chip to try another.')});
+        e.on?.('error',err=>{if(my===attempt&&engine===e){run.result='stopped';run.stopError=String(err?.message||err||'error');diag.emit();status('Playback stopped · '+ENGINE_LABELS[name]+'. Open Diagnostics or tap the engine chip to try another.')}});
         sync();wake();return name;
       }catch(err){
         if(err?.aborted||my!==attempt){try{e.destroy()}catch{};return}
-        errors.push({name:ENGINE_LABELS[name],message:String(err?.message||err)});
+        step.ms=Date.now()-t0;step.error=String(err?.message||err);if(err?.status)step.status=err.status;
+        try{step.stats=e.stats?.()}catch{}
+        errors.push({name:ENGINE_LABELS[name],message:step.error});diag.emit();
         try{e.destroy()}catch{};if(engine===e)engine=null;
       }
     }
     if(my!==attempt)return;
+    run.live=null;
     const why=errors.map(x=>x.name+': '+x.message).join(' · ');
-    if(legacy?.compatible&&/\/media\//.test(url)){status('Trying compatible playback… '+why);ui.mode='Compatible';sync();legacy.compatible();return 'compatible'}
-    status(errors.length?'This channel would not play. '+why:'No playback engine is available in this browser.');
+    if(legacy?.compatible&&/\/media\//.test(url)){run.result='compatible';diag.emit();status('Trying compatible playback… '+why+forcedNote);ui.mode='Compatible';sync();legacy.compatible();return 'compatible'}
+    run.result='failed';diag.emit();
+    status(errors.length?'This channel would not play. '+why+forcedNote:'No playback engine is available in this browser.'+(info.skipped.length?' '+info.skipped.map(x=>ENGINE_LABELS[x.name]+': '+x.reason).join(' · '):''));
     return null;
   }
 };
