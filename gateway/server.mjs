@@ -9,9 +9,10 @@ import {execFile} from 'node:child_process';
 import {createRemuxManager} from './remux.mjs';
 import {createDownloadManager} from './downloads.mjs';
 import {pathToFileURL} from 'node:url';
+import {createTapRegistry,TOKEN as TAP_TOKEN} from './tap.mjs';
 import {xtreamQuery,sanitizeProviderJson,parseM3U,m3uKind,decodeShortEpg,parseXmltv,parseAllowList,hostAllowed,fmp4Arguments,tsArguments,createLiveTranscoder,trendingTitles} from './iptv.mjs';
 // Shown by /health and the web player's Diagnostics panel. Bump with gateway changes.
-export const GATEWAY_VERSION='2026.11.28-audio';
+export const GATEWAY_VERSION='2026.11.28-tap';
 
 export function publicAddress(address) {
   if (isIP(address)===4) {
@@ -114,6 +115,12 @@ export function hlsProbeOptions(help) {
   // FFmpeg 7/8 added independent extension checks. Relay tickets intentionally have no suffix.
   return ['-allowed_extensions','ALL',...(help.includes('allowed_segment_extensions')?['-allowed_segment_extensions','ALL']:[]),...(help.includes('extension_picky')?['-extension_picky','0']:[])];
 }
+// The tap needs ffmpeg's libmp3lame; without it the extra output would break the whole stream, so check once.
+let mp3Check;
+export function hasMp3Encoder(){
+  if(!mp3Check)mp3Check=new Promise(resolve=>execFile('ffmpeg',['-hide_banner','-encoders'],{timeout:5000,maxBuffer:1<<20},(error,stdout)=>resolve(!error&&/\blibmp3lame\b/.test(stdout))));
+  return mp3Check;
+}
 let probeOptions;
 async function supportedProbeOptions(){
   if(!probeOptions)probeOptions=new Promise((resolve,reject)=>execFile('ffprobe',['-hide_banner','-h','demuxer=hls'],{timeout:5000,maxBuffer:65536},(error,stdout)=>error?reject(Error('media_probe_unavailable')):resolve(hlsProbeOptions(stdout))));
@@ -138,7 +145,9 @@ export async function probeMedia(url) {
   const container=/^[a-z0-9_,]+$/.test(parsed.format?.format_name||'')?parsed.format.format_name.slice(0,100):'unknown';
   return {streams,container};
 }
-export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.github.io',fetchVault=fetch,upstream=providerRequest,probe=probeMedia,now=Date.now,maxSessions=20,moviesDir=process.env.MOVIES_PATH||'',tvDir=process.env.TV_PATH||'',downloadStatfs,tmdbKey=process.env.TMDB_API_KEY||'',tmdbFetch=fetch,allowedHosts=process.env.IPTV_ALLOWED_HOSTS||'',spawnFn,maxTranscodes=Number(process.env.MAX_TRANSCODES||2),transcodeWaitMs=Number(process.env.TRANSCODE_WAIT_MS||4000),allowTranscode=process.env.ALLOW_TRANSCODE!=='0',probeFailVideo=process.env.FMP4_PROBE_FAIL==='transcode'?'transcode':'copy',commit=process.env.GATEWAY_COMMIT||''}={}) {
+export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.github.io',fetchVault=fetch,upstream=providerRequest,probe=probeMedia,now=Date.now,maxSessions=20,moviesDir=process.env.MOVIES_PATH||'',tvDir=process.env.TV_PATH||'',downloadStatfs,tmdbKey=process.env.TMDB_API_KEY||'',tmdbFetch=fetch,allowedHosts=process.env.IPTV_ALLOWED_HOSTS||'',spawnFn,maxTranscodes=Number(process.env.MAX_TRANSCODES||2),transcodeWaitMs=Number(process.env.TRANSCODE_WAIT_MS||4000),allowTranscode=process.env.ALLOW_TRANSCODE!=='0',probeFailVideo=process.env.FMP4_PROBE_FAIL==='transcode'?'transcode':'copy',commit=process.env.GATEWAY_COMMIT||'',audioTap=process.env.AUDIO_TAP!=='0',tapWaitMs=6000,mp3Encoder=hasMp3Encoder}={}) {
+  // Audio tap for Tesla's canvas player (MP3 copy of the canvas stream's audio, same ffmpeg). AUDIO_TAP=0 turns it off.
+  const tapEnabled=!!audioTap;const taps=createTapRegistry({waitMs:tapWaitMs});
   const sessions=new Map();
   const allowList=parseAllowList(allowedHosts);
   const transcoder=createLiveTranscoder({...(spawnFn?{spawn:spawnFn}:{}),maxJobs:maxTranscodes,waitMs:transcodeWaitMs});
@@ -165,14 +174,14 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Content-Type-Options','nosniff');
     const requestOrigin=req.headers.origin;
     if(requestOrigin&&requestOrigin!==origin)return json(res,403,{error:'origin_not_allowed'});
-    if(requestOrigin){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','X-Ant-Video, X-Ant-Video-Reason, X-Ant-Audio, X-Ant-Source-Codec, X-Ant-Transcodes, X-Ant-Gateway, X-Ant-Replaced, Retry-After')}
+    if(requestOrigin){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','X-Ant-Video, X-Ant-Video-Reason, X-Ant-Audio, X-Ant-Source-Codec, X-Ant-Transcodes, X-Ant-Gateway, X-Ant-Replaced, X-Ant-Tap, Retry-After')}
     res.setHeader('Vary','Origin');
     if(requestOrigin===origin&&req.headers['access-control-request-private-network']==='true')res.setHeader('Access-Control-Allow-Private-Network','true');
     if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Methods','POST, GET, OPTIONS');res.setHeader('Access-Control-Allow-Headers','authorization, content-type, range');res.writeHead(204);res.end();return}
     clean();
     try {
       const path=new URL(req.url,'http://localhost').pathname;
-      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus'],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
+      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus',...(tapEnabled?['audio_tap']:[])],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
       if(path==='/api/connect'&&req.method==='POST') {
         const auth=req.headers.authorization;
         if(!auth?.startsWith('Bearer ')||auth.length>8192)return json(res,401,{error:'sign_in_required'});
@@ -381,6 +390,23 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         await Promise.all(Array.from({length:Math.min(6,ids.length)},worker));
         return json(res,200,{epg,source:'xtream'});
       }
+      // GET /iptv/tap/<session>/<token>?at=<media seconds>&sub=<id> — MP3 for a plain <audio src>. No slot, no provider connection.
+      // GET /iptv/tapinfo/<session>/<token>?sub=<id> — where that listener started (media seconds), for A/V sync.
+      if((path.startsWith('/iptv/tap/')||path.startsWith('/iptv/tapinfo/'))&&req.method==='GET'){
+        const match=path.match(/^\/iptv\/(tap|tapinfo)\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
+        if(!match||!TAP_TOKEN.test(match[3]))return json(res,404,{error:'not_found'});
+        const [,kind,id,token]=match;if(!sessions.get(id))return json(res,401,{error:'stream_session_expired'});
+        if(!tapEnabled)return json(res,404,{error:'audio_tap_disabled'});
+        const q=new URL(req.url,'http://localhost').searchParams;const sub=/^[A-Za-z0-9_-]{4,40}$/.test(q.get('sub')||'')?q.get('sub'):'';
+        const key=id+'/'+token;
+        if(kind==='tapinfo'){const t=taps.get(key);return t?json(res,200,t.info(sub)):json(res,404,{error:'tap_not_found'})}
+        const gone=new AbortController();res.on('close',()=>gone.abort());
+        const tap=await taps.wait(key,{signal:gone.signal});
+        if(res.destroyed)return;if(!tap)return json(res,404,{error:'tap_not_found'});
+        const at=q.has('at')?Number(q.get('at')):NaN;
+        tap.listen(res,{at:Number.isFinite(at)&&at>=0&&at<86400*2?at:NaN,sub,headers:{'Content-Type':'audio/mpeg','Cache-Control':'no-store','X-Accel-Buffering':'no','X-Ant-Gateway':GATEWAY_VERSION}});
+        return;
+      }
       if(path.startsWith('/iptv/stream/')&&req.method==='GET'){
         const match=path.match(/^\/iptv\/stream\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
         if(!match)return json(res,404,{error:'not_found'});
@@ -423,9 +449,17 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
             }catch(error){video=probeFailVideo;reason='probe-failed:'+(String(error?.message||'').replace(/[^a-z0-9_]/gi,'').slice(0,40)||'error')}
             if(video==='transcode'&&!allowTranscode){video='copy';reason+='+transcode-disabled'}
           }
+          // Audio tap: only when asked (?tap=<token>), enabled, and the source has an audio track.
+          const tapToken=q.get('tap');let tapState='';
+          if(tapToken){
+            if(!TAP_TOKEN.test(tapToken))tapState='off:bad-token';else if(!tapEnabled)tapState='off:disabled';
+            else if(!(await Promise.resolve(typeof mp3Encoder==='function'?mp3Encoder():mp3Encoder).catch(()=>false)))tapState='off:no-mp3-encoder';
+            else{let info=null;try{info=await inspection(session,key,input,{wait:true})}catch{}
+              tapState=!info?'off:probe-failed':info.streams?.some(s=>s.type==='audio')?'mp3':'off:no-audio'}
+          }
           if(res.destroyed){slot.release();return}
           const s=transcoder.stats();
-          return void transcoder.start(fmp4Arguments(input,{video,start,live,height,hlsOptions,audio:audioCodec}),res,'video/mp4',{owner,slot,headers:{...base,'X-Ant-Audio':audioCodec,'X-Ant-Video':video,'X-Ant-Video-Reason':reason,...(sourceCodec?{'X-Ant-Source-Codec':sourceCodec}:{}),'X-Ant-Transcodes':(s.active+1)+'/'+s.max}});
+          return void transcoder.start(fmp4Arguments(input,{video,start,live,height,hlsOptions,audio:audioCodec,tap:tapState==='mp3'?'mp3':''}),res,'video/mp4',{owner,slot,...(tapState==='mp3'?{tap:stream=>taps.attach(id+'/'+tapToken,stream)}:{}),headers:{...base,...(tapState?{'X-Ant-Tap':tapState}:{}),'X-Ant-Audio':audioCodec,'X-Ant-Video':video,'X-Ant-Video-Reason':reason,...(sourceCodec?{'X-Ant-Source-Codec':sourceCodec}:{}),'X-Ant-Transcodes':(s.active+1)+'/'+s.max}});
         }finally{slot.release()}
       }
       if(path.startsWith('/iptv/trending/')&&req.method==='GET'){
@@ -547,7 +581,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
       return json(res,['probe_busy','transcoder_busy'].includes(error.message)?429:502,{error:known.includes(error.message)?error.message:'gateway_request_failed'});
     }
   });
-  server.on('close',()=>{void remux.close();downloads.close();transcoder.close()});server.closeCompatibility=()=>remux.close();
+  server.on('close',()=>{void remux.close();downloads.close();transcoder.close();taps.close()});server.closeCompatibility=()=>remux.close();
   server.requestTimeout=30000;server.headersTimeout=15000;
   return server;
 }

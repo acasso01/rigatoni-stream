@@ -135,7 +135,29 @@ class AdtsDecoder{
   }
   close(){this.closed=true;this.frames=[];this.prev=null}
 }
-const api={probe,requestCodec,choosePath,adts,adtsHeader,ascInfo,planes,AudioOut,AdtsDecoder,PROBE_ADTS,_reset(){support=null}};
+// A 1 s mono 16-bit WAV of near-silence (±8 LSB dither, about −72 dBFS: inaudible, but not digital zero, so
+// a browser that only treats "audible" media as playing still counts it). Looped by a real-src <audio> element
+// to give the page media/audio focus while the sound itself goes through Web Audio.
+function quietWav(rate=8000,seconds=1){
+  const n=rate*seconds,buf=new ArrayBuffer(44+n*2),v=new DataView(buf);const str=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i))};
+  str(0,'RIFF');v.setUint32(4,36+n*2,true);str(8,'WAVE');str(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,n*2,true);
+  let x=12345;for(let i=0;i<n;i++){x=(x*1103515245+12345)&0x7fffffff;v.setInt16(44+i*2,(x>>16)%17-8,true)}
+  return new Uint8Array(buf);
+}
+let quietUrl=null;
+function quietSrc(){
+  if(quietUrl)return quietUrl;const bytes=quietWav();
+  try{if(root.URL?.createObjectURL&&root.Blob){quietUrl=root.URL.createObjectURL(new root.Blob([bytes],{type:'audio/wav'}));return quietUrl}}catch{}
+  if(typeof root.btoa!=='function')return null;let bin='';for(let i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);quietUrl='data:audio/wav;base64,'+root.btoa(bin);return quietUrl;
+}
+// Gateway audio tap address for a canvas stream URL (…/iptv/stream/<session>/<key>?…) and a token.
+function tapUrls(streamUrl,token){
+  const m=String(streamUrl||'').match(/^(https?:\/\/[^/?#]+)\/iptv\/stream\/([A-Za-z0-9_-]+)\//);if(!m||!token)return null;
+  return {audio:(at,sub)=>m[1]+'/iptv/tap/'+m[2]+'/'+token+'?at='+(Math.max(0,Number(at)||0)).toFixed(3)+'&sub='+sub,info:sub=>m[1]+'/iptv/tapinfo/'+m[2]+'/'+token+'?sub='+sub};
+}
+function token(n=20){const a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';let s='';const r=new Uint8Array(n);try{root.crypto.getRandomValues(r)}catch{for(let i=0;i<n;i++)r[i]=Math.random()*256}for(let i=0;i<n;i++)s+=a[r[i]&63];return s}
+const api={probe,requestCodec,choosePath,adts,adtsHeader,ascInfo,planes,AudioOut,AdtsDecoder,PROBE_ADTS,quietWav,quietSrc,tapUrls,token,_reset(){support=null}};
 root.AntCanvasAudio=api;
 if(typeof module==='object'&&module.exports)module.exports=api;
 })(typeof globalThis!=='undefined'?globalThis:window);

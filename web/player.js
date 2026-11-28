@@ -55,39 +55,72 @@ const audio={
       if(this.ctx)this.ctx.addEventListener?.('statechange',()=>this.emit())}
     return this.ctx;
   },
-  // Output mode: 'element' sends Web Audio through a MediaStream into a hidden <audio> element (Tesla only plays
-  // browser sound on the car speakers while a media element plays; audio-only elements aren't paused in Drive),
-  // 'direct' uses AudioContext.destination. Auto = element in Tesla's browser, direct elsewhere.
-  get outputMode(){const m=store.get('ant-audio-out','auto');return ['auto','element','direct'].includes(m)?m:'auto'},
-  set outputMode(m){store.set('ant-audio-out',m);this.emit()},
-  useElement(){const m=this.outputMode;return m==='element'||(m==='auto'&&isTesla())},
-  output(ctx){
-    if(!ctx)return null;
-    if(!this.useElement()||typeof ctx.createMediaStreamDestination!=='function'){this.sink={kind:'destination',reason:this.useElement()?'MediaStream output unsupported':this.outputMode==='direct'?'set to direct':'not Tesla'};return ctx.destination}
-    if(!this.msd||this.msdCtx!==ctx){
-      this.msd=ctx.createMediaStreamDestination();this.msdCtx=ctx;
-      if(!this.el){const a=doc.createElement('audio');a.setAttribute('playsinline','');a.autoplay=true;a.hidden=true;a.setAttribute('aria-hidden','true');
-        for(const ev of ['play','playing','pause','error'])a.addEventListener(ev,()=>{if(ev==='error')this.elError=String(a.error?.message||a.error?.code||'error');this.emit()});
-        doc.body.append(a);this.el=a}
-      this.el.srcObject=this.msd.stream;
-    }
-    this.sink={kind:'element',reason:this.outputMode==='element'?'set to media element':'Tesla browser'};
-    this.playSink();
-    return this.msd;
+  // Canvas sound output. Tesla's browser decodes our audio fine but may not put Web Audio on the car speakers,
+  // so there are several routes to try (Settings → Canvas audio output, or Diagnostics → Audio → Try output):
+  //  unlock  (A) Web Audio → speakers, plus a hidden <audio> looping a real (near-silent) WAV, so the page holds media focus
+  //  element (B) Web Audio → MediaStream → hidden <audio srcObject>
+  //  network (C) a hidden <audio src> playing the gateway's MP3 audio tap; the canvas picture follows its clock (Pi update)
+  //  direct  (D) Web Audio → speakers only
+  // Auto = A in Tesla's browser (C one tap away), D elsewhere. One hidden <audio> element is reused for A/B/C,
+  // so after the first tap the browser lets it play again when the source changes.
+  OUT_MODES:['auto','unlock','element','network','direct'],
+  get outputMode(){const m=store.get('ant-audio-out','auto');return this.OUT_MODES.includes(m)?m:'auto'},
+  set outputMode(m){store.set('ant-audio-out',this.OUT_MODES.includes(m)?m:'auto');this.emit()},
+  resolvedMode(){const m=this.outputMode;return m==='auto'?(isTesla()?'unlock':'direct'):m},
+  useElement(){return this.resolvedMode()==='element'},
+  // Ask the gateway for the MP3 tap with every canvas stream in Tesla (or when C is picked), so C starts without a reload.
+  wantTap(){return isTesla()||this.resolvedMode()==='network'},
+  // Extra gain (×2/×4) with a limiter, for a car whose browser audio comes out very quietly.
+  get boost(){const b=Number(store.get('ant-audio-boost','1'));return [1,2,4].includes(b)?b:1},
+  set boost(b){store.set('ant-audio-boost',String([1,2,4].includes(Number(b))?Number(b):1));this.emit()},
+  mediaEl(){
+    if(!this.el){const a=doc.createElement('audio');a.setAttribute('playsinline','');a.preload='auto';a.hidden=true;a.setAttribute('aria-hidden','true');
+      for(const ev of ['play','playing','pause','error','ended','stalled','waiting'])a.addEventListener(ev,()=>{if(ev==='error')this.elError=String(a.error?.message||('media error '+(a.error?.code||'')));if(ev==='playing')this.elError=null;this.emit()});
+      doc.body.append(a);this.el=a}
+    return this.el;
   },
-  playSink(){const a=this.el;if(!a||!a.paused)return;try{const p=a.play();p?.then?.(()=>{this.elError=null;this.emit()},e=>{this.elError=e?.name||String(e);this.emit()})}catch(e){this.elError=String(e?.message||e)}},
-  sinkBlocked(){return !!(this.el&&this.sink?.kind==='element'&&this.el.paused)},
-  sinkInfo(){const a=this.el;return {...(this.sink||{kind:'none'}),mode:this.outputMode,...(this.sink?.kind==='element'&&a?{elementPaused:a.paused,elementMuted:a.muted,readyState:a.readyState,lastError:this.elError||null}:{}),contextSampleRate:this.ctx?.sampleRate||null,contextError:this.ctxError||null}},
+  _setSource(kind,src){
+    const a=this.mediaEl();if(this.elSource===kind&&(kind==='stream'?a.srcObject===src:a.getAttribute('src')===src))return a;
+    try{a.pause()}catch{}
+    if(kind==='stream'){a.removeAttribute('src');a.loop=false;a.srcObject=src}
+    else{try{a.srcObject=null}catch{};a.loop=kind==='quiet';if(src)a.src=src;else{a.removeAttribute('src');try{a.load()}catch{}}}
+    this.elSource=kind;this.elError=null;return a;
+  },
+  // Where the canvas engine's Web Audio graph ends, for the current mode. 'network' keeps Web Audio silent (the engine sets
+  // gain 0) and plays the element from the gateway instead; the engine calls startNetwork() with the tap address.
+  output(ctx,mode=this.resolvedMode()){
+    if(!ctx)return null;const why=this.outputMode==='auto'?(isTesla()?'Tesla browser':'not Tesla'):'picked';
+    if(mode==='element'&&typeof ctx.createMediaStreamDestination==='function'){
+      if(!this.msd||this.msdCtx!==ctx){this.msd=ctx.createMediaStreamDestination();this.msdCtx=ctx}
+      this._setSource('stream',this.msd.stream);this.sink={kind:'element',mode,reason:why};this.playSink();return this.msd;
+    }
+    if(mode==='unlock'){const src=root.AntCanvasAudio?.quietSrc?.();if(src){this._setSource('quiet',src);this.sink={kind:'destination+quiet',mode,reason:why};this.playSink();return ctx.destination}}
+    if(mode==='network'){this.sink={kind:'network',mode,reason:why};return ctx.destination}
+    if(this.el&&this.elSource!=='none'){this._setSource('none','')}
+    this.sink={kind:'destination',mode:'direct',reason:mode==='element'?'MediaStream output unsupported':why};return ctx.destination;
+  },
+  startNetwork(url,at){const a=this._setSource('network',url);a.volume=this.volume;a.muted=this.silent;this.net={url,at,start:null,startedAt:Date.now(),restarts:(this.net?.restarts??-1)+1};this.playSink();return a},
+  stopNetwork(){if(this.elSource==='network')this._setSource('none','');this.net=null},
+  netTime(){const a=this.el,n=this.net;if(!n||!a||this.elSource!=='network'||a.paused||a.readyState<2||!(a.currentTime>0))return null;return (n.start??n.at)+a.currentTime},
+  playSink(){const a=this.el;if(!a||!a.paused||this.elSource==='none'||!this.elSource)return;try{const p=a.play();p?.then?.(()=>{this.elError=null;this.emit()},e=>{this.elError=e?.name||String(e);this.emit()})}catch(e){this.elError=String(e?.message||e)}},
+  pauseSink(){try{if(this.el&&!this.el.paused)this.el.pause()}catch{}},
+  sinkBlocked(){return !!(this.el&&this.sink&&this.sink.kind!=='destination'&&this.elSource&&this.elSource!=='none'&&this.el.paused)},
+  sinkInfo(){const a=this.el,k=this.sink?.kind;const usesEl=a&&k&&k!=='destination';
+    return {...(this.sink||{kind:'none'}),setting:this.outputMode,boost:this.boost,...(usesEl?{elementPaused:a.paused,elementMuted:a.muted,elementSource:this.elSource,readyState:a.readyState,networkState:a.networkState,elementTime:Math.round((a.currentTime||0)*10)/10,lastError:this.elError||null}:{}),
+      ...(k==='network'&&this.net?{net:{at:this.net.at,start:this.net.start,restarts:this.net.restarts,clock:this.netTime()}}:{}),contextSampleRate:this.ctx?.sampleRate||null,contextError:this.ctxError||null}},
   // Call only from inside a user gesture (tap, click, key).
   unlock(create){
     const ctx=create?this.context():this.ctx;
     if(ctx&&ctx.state!=='running'&&ctx.state!=='closed')try{ctx.resume().catch(()=>{})}catch{}
+    // Bless the shared <audio> inside the gesture (quiet loop if it has nothing yet), so A/B/C can start it later.
+    if(create&&isTesla()&&this.resolvedMode()!=='direct'&&(!this.elSource||this.elSource==='none')&&root.AntCanvasAudio?.quietSrc)this._setSource('quiet',root.AntCanvasAudio.quietSrc());
     this.playSink();
     if(this.autoMuted){this.autoMuted=false;this.emit()}
   },
   setVolume(v){v=clamp01(Number(v)||0);store.set('ant-volume',String(v));if(v>0&&this.muted)store.set('ant-muted','0');this.autoMuted=false;this.emit()},
   setMuted(m){store.set('ant-muted',m?'1':'0');if(!m&&this.volume===0)store.set('ant-volume','0.5');this.autoMuted=false;this.emit()},
   applyTo(video){if(!video)return;try{video.volume=this.volume}catch{}video.muted=this.silent},
+  applyNet(){if(this.el&&this.elSource==='network')this.applyTo(this.el)},
   on(f){this.listeners.add(f);return()=>this.listeners.delete(f)},
   emit(){for(const f of this.listeners)try{f()}catch{}}
 };
@@ -149,7 +182,7 @@ class MpegtsEngine extends VideoEngine{
   destroy(){try{this.player?.pause();this.player?.unload();this.player?.detachMediaElement();this.player?.destroy()}catch{}super.destroy()}
 }
 class CanvasWrap{
-  constructor(stage,video){this.name='canvas';this.video=video;this.inner=new root.AntCanvasEngine.CanvasEngine(stage,{live:true,audio:{context:()=>audio.context(),output:c=>audio.output(c),sinkBlocked:()=>audio.sinkBlocked(),sinkInfo:()=>audio.sinkInfo(),volume:audio.volume,muted:audio.silent}});this.handlers=[]}
+  constructor(stage,video){this.name='canvas';this.video=video;this.inner=new root.AntCanvasEngine.CanvasEngine(stage,{live:true,audio:{context:()=>audio.context(),output:(c,m)=>audio.output(c,m),mode:()=>audio.resolvedMode(),auto:()=>audio.outputMode==='auto',boost:()=>audio.boost,wantTap:()=>audio.wantTap(),startNetwork:(u,at)=>audio.startNetwork(u,at),stopNetwork:()=>audio.stopNetwork(),setNetStart:t=>{if(audio.net)audio.net.start=t},netTime:()=>audio.netTime(),applyNet:()=>audio.applyNet(),pauseSink:()=>audio.pauseSink(),sinkBlocked:()=>audio.sinkBlocked(),sinkInfo:()=>audio.sinkInfo(),volume:audio.volume,muted:audio.silent}});this.handlers=[]}
   get paused(){return this.inner.paused}get currentTime(){return this.inner.currentTime}get duration(){return Infinity}get videoHeight(){return this.inner.videoHeight}
   play(){return this.inner.play()}pause(){this.inner.pause()}setMuted(m){this.inner.setMuted(m)}setVolume(v){this.inner.setVolume(v)}seek(){}
   get audioBlocked(){return this.inner.audioBlocked}get audioIssue(){return this.inner.audioIssue}
@@ -276,6 +309,10 @@ function controlTarget(t){return !!t?.closest?.('button,input,select,textarea,a,
 // Touch: a tap toggles the controls. Mouse: hovering already shows them, so a click just keeps them up.
 function onStageTap(e){if(controlTarget(e.target))return;if(lastPointer==='mouse'||Date.now()-unlockedAt<1000||ui.stage.classList.contains('ant-idle'))wake();else hideControls()}
 function hideControls(){clearTimeout(hideTimer);ui.stage.classList.add('ant-idle')}
+// Media Session: tell the browser (and the car) what is playing; some cars only route sound for a page that has one.
+function setMediaSession(c){const ms=root.navigator?.mediaSession;if(!ms)return;
+  try{if(root.MediaMetadata)ms.metadata=new root.MediaMetadata({title:String(c?.name||'Ant Streams').slice(0,120),artist:'Ant Streams',album:isLive?'Live TV':''})}catch{}
+  try{ms.playbackState='playing'}catch{}}
 function applyAudio(){
   if(!ui.ready)return;const v=audio.volume,off=audio.silent||v===0;
   audio.applyTo(ui.video);try{engine?.setVolume?.(v);engine?.setMuted?.(audio.silent)}catch{}
@@ -329,6 +366,9 @@ const api={
   __test:{VideoEngine,CanvasWrap},get engine(){return engine},
   progress(){return readJSON(PROGRESS_KEY,{})},recentLive(){return readJSON(RECENT_KEY,[])},
   handles(){return settings.engine!=='legacy'},
+  // Switch the canvas sound output now (call inside the tap): restarts only the audio, the picture keeps playing.
+  setAudioOutput(m){audio.outputMode=m;audio.unlock(true);let ok=false;try{ok=!!engine?.inner?.setAudioOutput?.()}catch{}applyAudio();return ok},
+  setAudioBoost(b){audio.boost=b;audio.unlock(true);try{engine?.inner?.setAudioOutput?.()}catch{}applyAudio()},
   track(c,mode){init();current=c?{...c,resumed:false}:null;isLive=!c||!c.kind||c.kind==='live';engine&&api.stop();ui.mode=mode||null;if(ui.ready){ui.stage.classList.toggle('ant-is-live',isLive);ui.back.hidden=ui.fwd.hidden=isLive;wake();sync()}},
   stop(){attempt++;const e=engine;engine=null;if(e)try{e.destroy()}catch{};if(ui.video)ui.video.classList.remove('ant-hidden')},
   async playLive({c,url,iptv,legacy,hevc}){
@@ -350,7 +390,7 @@ const api={
       if(my!==attempt)return;
       status('Connecting with '+ENGINE_LABELS[name]+'…'+forcedNote);ui.mode=ENGINE_LABELS[name];sync();
       const e=name==='native'?new NativeEngine(ui.video):name==='hlsjs'?new HlsEngine(ui.video):name==='mpegts'?new MpegtsEngine(ui.video):new CanvasWrap(ui.stage,ui.video);
-      engine=e;applyAudio();
+      engine=e;applyAudio();setMediaSession(current);
       const step={engine:name,started:Date.now(),ms:null,ok:false,error:null};run.attempts.push(step);run.live=e;diag.emit();
       const t0=Date.now();
       try{

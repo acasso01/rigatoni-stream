@@ -130,7 +130,11 @@ export function assertRelayInput(input){
   if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!/^\/media\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(url.pathname)||url.search||url.hash||url.username||url.password)throw Error('unsafe_target');
   return url.href;
 }
-export function fmp4Arguments(input,{video='copy',start=0,live=true,height=1080,hlsOptions=[],audio='aac'}={}){
+// tap='mp3': a second output on pipe:3 with the same audio as MP3 (gateway/tap.mjs fans it out to <audio> elements).
+// Only added when the source has audio, otherwise ffmpeg would refuse the empty second output. aresample pads the start
+// and fills timestamp gaps with silence, so "samples so far / rate" stays on the fMP4 timeline (gateway/tap.mjs relies on it).
+export const TAP_ARGS=['-map','0:a:0','-af','aresample=async=1000:first_pts=0','-c:a','libmp3lame','-b:a','128k','-ac','2','-ar','48000','-write_xing','0','-id3v2_version','0','-flush_packets','1','-f','mp3','pipe:3'];
+export function fmp4Arguments(input,{video='copy',start=0,live=true,height=1080,hlsOptions=[],audio='aac',tap=''}={}){
   const src=assertRelayInput(input);
   const seek=!live&&start>0?['-ss',String(Math.floor(start))]:[];
   const v=video==='transcode'
@@ -138,7 +142,7 @@ export function fmp4Arguments(input,{video='copy',start=0,live=true,height=1080,
     :['-c:v','copy'];
   return ['-nostdin','-v','error','-protocol_whitelist','http,tcp,crypto',...hlsOptions,'-rw_timeout','15000000','-fflags','+genpts+discardcorrupt',...(live?[]:['-re']),...seek,'-i',src,
     '-map','0:v:0','-map','0:a:0?',...v,...(audio==='opus'?['-c:a','libopus','-b:a','128k']:['-c:a','aac','-b:a','160k']),'-ac','2','-ar','48000',
-    '-f','mp4','-movflags','frag_keyframe+empty_moov+default_base_moof','-frag_duration','1000000','-muxdelay','0','pipe:1'];
+    '-f','mp4','-movflags','frag_keyframe+empty_moov+default_base_moof','-frag_duration','1000000','-muxdelay','0','pipe:1',...(tap==='mp3'?TAP_ARGS:[])];
 }
 export function tsArguments(input,{hlsOptions=[]}={}){
   const src=assertRelayInput(input);
@@ -161,7 +165,7 @@ export function createLiveTranscoder({spawn=nodeSpawn,maxJobs=2,waitMs=4000,star
   const jobs=new Set();let reserved=0;const waiters=[];
   const capacity=()=>jobs.size+reserved<maxJobs;
   const notify=()=>{while(waiters.length&&capacity()){reserved++;waiters.shift()()}};
-  const finish=job=>{if(!jobs.delete(job))return;clearTimeout(job.startTimer);clearInterval(job.stallTimer);try{job.child.kill('SIGKILL')}catch{};notify()};
+  const finish=job=>{if(!jobs.delete(job))return;try{job.tap?.end?.()}catch{};clearTimeout(job.startTimer);clearInterval(job.stallTimer);try{job.child.kill('SIGKILL')}catch{};notify()};
   const reap=()=>{for(const j of [...jobs])if(j.res.destroyed||j.res.socket?.destroyed)finish(j)};
   const busy=()=>transcoderError('transcoder_busy',{status:429,max:maxJobs,active:jobs.size,retryAfter:2});
   const preempt=owner=>{let n=0;if(owner)for(const j of [...jobs])if(j.owner===owner){j.preempted=true;finish(j);try{j.res.destroy()}catch{};n++}return n};
@@ -182,10 +186,12 @@ export function createLiveTranscoder({spawn=nodeSpawn,maxJobs=2,waitMs=4000,star
       });
       return Object.assign(slot(),{replaced,waited:true});
     },
-    start(args,res,contentType,{owner='',headers={},slot:held=null}={}){
+    start(args,res,contentType,{owner='',headers={},slot:held=null,tap=null}={}){
       if(!(held&&held.take())){reap();if(!capacity())throw busy()}
-      const child=spawn('ffmpeg',args,{stdio:['ignore','pipe','pipe']});
+      const child=spawn('ffmpeg',args,{stdio:tap?['ignore','pipe','pipe','pipe']:['ignore','pipe','pipe']});
       const job={child,res,owner,stderr:'',lastDrain:now(),first:true};jobs.add(job);
+      // Audio tap (pipe:3): handed to the tap registry, which always drains it. Same process, same slot.
+      if(tap&&child.stdio?.[3]){try{job.tap=tap(child.stdio[3])}catch{}}
       child.stderr?.on('data',d=>{job.stderr=(job.stderr+d).slice(-4000)});
       const fail=(status,code)=>{
         if(!res.headersSent&&!res.destroyed){const detail=sanitizeFfmpegError(job.stderr);res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',...headers});res.end(JSON.stringify({error:code,...(detail?{detail}:{})}))}

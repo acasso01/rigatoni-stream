@@ -64,6 +64,15 @@ CORS). `/health` adds `version`, `features`, `transcodes {max,active,waiting}`, 
 optional `commit` (set `GATEWAY_COMMIT`). All of these are optional environment variables with
 defaults in code, so `compose.yaml` does not need editing.
 
+Audio tap (2026.11.28-tap, for Tesla): when the page adds `&tap=<token>` to a canvas (`mode=fmp4`) request and the
+source has audio, the same ffmpeg also writes that audio as 128 kb/s MP3 to a second pipe. `GET /iptv/tap/<session>/<token>?at=<s>`
+streams it to a plain `<audio src>` element from the requested media time (the gateway keeps the last 12 s), and
+`GET /iptv/tapinfo/<session>/<token>?sub=<id>` says where a listener started, so the canvas picture can follow the
+element's clock. It opens no second provider connection and takes no `MAX_TRANSCODES` slot (one process, two outputs;
+about 3–5 % of one Pi 4 core for the MP3 encode). Response header `X-Ant-Tap: mp3 | off:<reason>`; `/health` feature
+`audio_tap`. Needs ffmpeg's libmp3lame (checked once; Alpine's ffmpeg has it). `AUDIO_TAP=0` turns it off.
+Older gateways ignore `&tap=`.
+
 Canvas audio (2026.11.28-audio): `&audio=opus` on the fMP4 route encodes audio with libopus instead of
 AAC (`X-Ant-Audio: aac|opus`, `/health` feature `audio_opus`). The page only asks for it when the browser's
 WebCodecs AudioDecoder rejects AAC but accepts Opus; older gateways ignore the parameter and keep sending AAC,
