@@ -83,6 +83,40 @@ export function parseM3U(text,{maxItems=100000}={}){
 // Classify M3U entries the same way Xtream labels them: /movie/ and /series/ paths are VOD.
 export function m3uKind(url){const p=new URL(url).pathname;return /\/movie\//.test(p)?'movie':/\/series\//.test(p)?'episode':'live'}
 
+// ---- TV shows from an M3U playlist ----
+// Xtream "get.php?username=…&password=…" playlists come from a provider that also has the series API.
+export function xtreamFromM3u(link){
+  let u;try{u=new URL(link)}catch{return null}
+  if(!/\/get\.php$/i.test(u.pathname))return null;
+  const username=u.searchParams.get('username')||'',password=u.searchParams.get('password')||'';
+  if(!username||!password)return null;
+  return {base:u.origin+u.pathname.replace(/\/get\.php$/i,''),username,password};
+}
+// "Show S01 E02 Title", "Show - S1E2", "Show 1x02". Null when there is no season/episode marker.
+export function parseEpisodeName(name){
+  const s=String(name||'').trim();
+  const m=s.match(/^(.*?)[\s._\-–|:]*\bS(\d{1,3})[\s._-]*E(\d{1,4})\b[\s._\-–|:]*(.*)$/i)||s.match(/^(.*?)[\s._\-–|:]*\b(\d{1,2})x(\d{1,3})\b[\s._\-–|:]*(.*)$/i);
+  if(!m)return null;const show=m[1].replace(/[\s._\-–|:]+$/,'').trim();if(!show)return null;
+  return {show,season:Number(m[2]),episode:Number(m[3]),title:m[4].trim()};
+}
+// Group /series/ playlist entries into shows per group-title (the same show in two groups stays two entries,
+// like Xtream lists it, so the page can offer both as places to stream from).
+export function buildM3uSeries(entries,{maxSeries=20000}={}){
+  const cats=new Map(),shows=new Map(),series=[];let nextEp=1;
+  for(const e of entries){
+    const p=parseEpisodeName(e.name)||{show:String(e.name||'Episode').trim(),season:1,episode:0,title:''};
+    const group=e.group||'Series';if(!cats.has(group))cats.set(group,String(cats.size+1));
+    const cid=cats.get(group),key=cid+'|'+p.show.toLowerCase();
+    let sh=shows.get(key);
+    if(!sh){if(series.length>=maxSeries)continue;sh={id:String(series.length+1),name:p.show.slice(0,512),category_id:cid,logo:e.logo||'',episodes:[]};shows.set(key,sh);series.push(sh)}
+    if(!sh.logo&&e.logo)sh.logo=e.logo;
+    const ext=(new URL(e.url).pathname.match(/\.(mp4|m4v|mov|mkv|avi|webm|ts|m3u8)$/i)||[])[1];
+    sh.episodes.push({id:String(nextEp++),season:p.season,episode_num:p.episode,title:(p.title||'').slice(0,512),container_extension:ext?ext.toLowerCase():'mp4',url:e.url,logo:e.logo||''});
+  }
+  for(const sh of series)sh.episodes.sort((a,b)=>a.season-b.season||a.episode_num-b.episode_num||Number(a.id)-Number(b.id));
+  return {categories:[...cats].map(([name,category_id])=>({category_id,category_name:String(name).slice(0,512)})),series};
+}
+
 // ---- EPG ----
 const b64=s=>{try{const t=Buffer.from(String(s||''),'base64').toString('utf8');return /\uFFFD/.test(t)?String(s||''):t}catch{return String(s||'')}};
 export function decodeShortEpg(json,{limit=8}={}){

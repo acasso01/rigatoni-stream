@@ -10,9 +10,9 @@ import {createRemuxManager} from './remux.mjs';
 import {createDownloadManager} from './downloads.mjs';
 import {pathToFileURL} from 'node:url';
 import {createTapRegistry,TOKEN as TAP_TOKEN} from './tap.mjs';
-import {xtreamQuery,sanitizeProviderJson,parseM3U,m3uKind,decodeShortEpg,parseXmltv,parseAllowList,hostAllowed,fmp4Arguments,tsArguments,createLiveTranscoder,trendingTitles} from './iptv.mjs';
+import {xtreamQuery,sanitizeProviderJson,parseM3U,m3uKind,decodeShortEpg,parseXmltv,parseAllowList,hostAllowed,xtreamFromM3u,buildM3uSeries,fmp4Arguments,tsArguments,createLiveTranscoder,trendingTitles} from './iptv.mjs';
 // Shown by /health and the web player's Diagnostics panel. Bump with gateway changes.
-export const GATEWAY_VERSION='2026.11.28-tap';
+export const GATEWAY_VERSION='2026.11.30-series';
 
 export function publicAddress(address) {
   if (isIP(address)===4) {
@@ -168,6 +168,41 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     session.pendingInspections.set(key,pending);currentProbe=pending;
     return pending;
   };
+  // Xtream player API for a provider found through an M3U get.php link (same shape as /api/connect's).
+  const xtreamApi=({base,username,password})=>{
+    const call=params=>{const url=new URL(base.replace(/\/+$/,'')+'/player_api.php');url.search=new URLSearchParams({username,password,...params}).toString();return url};
+    return {
+      api:async(action,project,maxItems,categoryId)=>{const {response}=await upstream(call({action,...(categoryId!==undefined?{category_id:categoryId}:{})}));if(response.statusCode!==200){response.resume();throw Error('provider_connection_failed')}return providerArray(response,project,{maxItems})},
+      apiObject:async(action,params)=>{const {response}=await upstream(call({...(action?{action}:{}),...(params||{})}));if(response.statusCode!==200){response.resume();throw Error('provider_connection_failed')}
+        let parsed;try{parsed=JSON.parse(await boundedBody(response,16*1024*1024))}catch{throw Error('provider_connection_failed')}return parsed}
+    };
+  };
+  // Does the playlist's provider answer the player API with these credentials? (10 s, never fatal.)
+  const xtreamWorks=async xc=>{
+    try{const {apiObject}=xtreamApi(xc);const r=await Promise.race([apiObject(undefined),new Promise((_,reject)=>setTimeout(()=>reject(Error('timeout')),10000).unref?.())]);
+      return !!r&&typeof r==='object'&&String(r.user_info?.auth)==='1'}catch{return false}
+  };
+  // Series catalog and show details built from an M3U playlist's own /series/ entries.
+  const m3uSeriesResponse=(res,session,info,query)=>{
+    const data=session.m3uSeries;const icon=u=>{if(!/^https?:\/\//i.test(u||''))return '';try{return session.register(new URL(u))}catch{return ''}};
+    if(!info){
+      const categoryId=query.get('category_id');
+      if(categoryId!==null&&!data.categories.some(c=>c.category_id===categoryId))return json(res,400,{error:'invalid_series_category'});
+      session.m3uSeriesList??=data.series.map(sh=>({kind:'series',stream_id:sh.id,name:sh.name,category_id:sh.category_id,stream_icon:icon(sh.logo)}));
+      const series=categoryId===null?session.m3uSeriesList:session.m3uSeriesList.filter(x=>x.category_id===categoryId);
+      return json(res,200,{categories:data.categories,series,...(categoryId===null?{}:{browse_by_category:true,category_id:categoryId})});
+    }
+    const seriesId=query.get('series_id');if(seriesId===null||!/^\d{1,20}$/.test(seriesId))return json(res,400,{error:'invalid_series_id'});
+    const sh=data.series[Number(seriesId)-1];if(!sh||sh.id!==seriesId)return json(res,400,{error:'invalid_series_id'});
+    const episodes={},streams={};session.episodeKeys??=new Set();
+    for(const ep of sh.episodes){
+      let registered;try{registered=session.register(new URL(ep.url))}catch{continue}
+      streams[ep.id]=registered;session.episodeKeys.add(registered.split('/').at(-1));
+      (episodes[String(ep.season)]??=[]).push({id:ep.id,episode_num:ep.episode_num,title:ep.title,season:ep.season,container_extension:ep.container_extension,stream_icon:icon(ep.logo!==sh.logo?ep.logo:''),plot:''});
+    }
+    const seasons=Object.keys(episodes).map(n=>({season_number:Number(n),episode_count:episodes[n].length,name:'Season '+n}));
+    return json(res,200,{info:{name:sh.name,plot:'',cast:'',director:'',genre:'',releaseDate:'',rating:'',youtube_trailer:'',episode_run_time:'',stream_icon:icon(sh.logo)},seasons,episodes,streams});
+  };
   const clean=()=>{for(const [id,s] of sessions)if(s.expires<=now()){sessions.delete(id);for(const key of s.compatibleKeys||[])void remux.stop(id+'/'+key)}};
   const json=(res,status,body)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(body))};
   const server=http.createServer(async(req,res)=>{
@@ -181,7 +216,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     clean();
     try {
       const path=new URL(req.url,'http://localhost').pathname;
-      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus',...(tapEnabled?['audio_tap']:[])],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
+      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus','m3u_series',...(tapEnabled?['audio_tap']:[])],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
       if(path==='/api/connect'&&req.method==='POST') {
         const auth=req.headers.authorization;
         if(!auth?.startsWith('Bearer ')||auth.length>8192)return json(res,401,{error:'sign_in_required'});
@@ -263,6 +298,8 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
       }
       if(path.startsWith('/api/series/')&&req.method==='GET'){
         const infoMatch=path.match(/^\/api\/series\/([A-Za-z0-9_-]+)\/info$/);
+        {const m=infoMatch||path.match(/^\/api\/series\/([A-Za-z0-9_-]+)$/),s=m&&sessions.get(m[1]);
+          if(s?.kind==='m3u'){if(s.seriesMode==='m3u')return m3uSeriesResponse(res,s,!!infoMatch,new URL(req.url,'http://localhost').searchParams);if(s.seriesMode!=='xtream')return json(res,404,{error:'series_unavailable'})}}
         if(infoMatch){
           const session=sessions.get(infoMatch[1]);
           if(!session)return json(res,401,{error:'stream_session_expired'});
@@ -343,9 +380,10 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         const parsed=parseM3U(await boundedBody(response,48*1024*1024),{maxItems:100000});
         const id=token(),resources=new Map(),resourceKeys=new Map();
         const register=url=>{if(resourceKeys.has(url.href))return '/media/'+id+'/'+resourceKeys.get(url.href);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('unsafe_target');if(resources.size>=300000)throw Error('session_resource_limit');const key=token();resources.set(key,url.href);resourceKeys.set(url.href,key);return '/media/'+id+'/'+key};
-        const groups=new Map(),channels=[],streams={},tvg=new Map();let skipped=0;
+        const groups=new Map(),channels=[],streams={},tvg=new Map();let skipped=0;const episodes=[];
         for(const entry of parsed.channels){
-          if(m3uKind(entry.url)!=='live'){skipped++;continue}
+          const kind=m3uKind(entry.url);
+          if(kind!=='live'){if(kind==='episode')episodes.push(entry);else skipped++;continue}
           if(!groups.has(entry.group))groups.set(entry.group,String(groups.size+1));
           const streamId=String(channels.length+1);
           streams[streamId]=register(new URL(entry.url));
@@ -355,9 +393,16 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         }
         if(!channels.length)return json(res,422,{error:'m3u_has_no_live_channels'});
         let epgUrl=null;if(parsed.epgUrl){try{const u=new URL(parsed.epgUrl);if(['http:','https:'].includes(u.protocol)&&hostAllowed(u,allowList))epgUrl=u.href}catch{}}
-        sessions.set(id,{kind:'m3u',expires:now()+4*60*60*1000,resources,register,tvg,epgUrl,secrets:[link.search.slice(1)].filter(x=>x.length>=3)});
+        const session={kind:'m3u',expires:now()+4*60*60*1000,resources,register,tvg,epgUrl,secrets:[link.search.slice(1)].filter(x=>x.length>=3)};
+        // TV shows: an Xtream get.php playlist uses the provider's series API (seasons, episodes, posters);
+        // any other playlist uses its own /series/ entries. Live TV above is unchanged either way.
+        const xc=xtreamFromM3u(link);
+        if(xc&&hostAllowed(new URL(xc.base),allowList)&&await xtreamWorks(xc)){Object.assign(session,xtreamApi(xc),{base:xc.base,username:xc.username,password:xc.password,seriesMode:'xtream'});session.secrets.push(...[xc.password,encodeURIComponent(xc.password)].filter(x=>x.length>=3))}
+        else if(episodes.length){session.m3uSeries=buildM3uSeries(episodes);session.seriesMode=session.m3uSeries.series.length?'m3u':''}
+        if(!session.seriesMode)skipped+=episodes.length;
+        sessions.set(id,session);
         const categories=[...groups].map(([name,cid])=>({category_id:cid,category_name:String(name).slice(0,512)}));
-        return json(res,200,{categories,channels:channels.map(({stream_id,name,category_id,stream_icon,catchup})=>({stream_id,name,category_id,stream_icon,catchup})),streams,iptv_session:id,epg:!!epgUrl,vod_skipped:skipped,expires_in:14400});
+        return json(res,200,{categories,channels:channels.map(({stream_id,name,category_id,stream_icon,catchup})=>({stream_id,name,category_id,stream_icon,catchup})),streams,iptv_session:id,epg:!!epgUrl,vod_skipped:skipped,...(session.seriesMode?{series_path:'/api/series/'+id}:{}),expires_in:14400});
       }
       if(path.startsWith('/iptv/api/')&&req.method==='GET'){
         const match=path.match(/^\/iptv\/api\/([A-Za-z0-9_-]+)$/),session=match&&sessions.get(match[1]);
