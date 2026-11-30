@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#050506"><title>Ant Streams</title>
 <script>try{var _t=localStorage.getItem('ant-appearance');document.documentElement.setAttribute('data-theme',['studio','dark','light','ghost','nebula'].indexOf(_t)>-1?_t:'studio')}catch(e){document.documentElement.setAttribute('data-theme','studio')}</script>
 <link rel="stylesheet" href="theme.css"><style>body.tesla-lite .hero{display:none}body.tesla-lite .rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;overflow:visible}body.tesla-lite .tile{width:auto;min-width:0;min-height:64px}body.tesla-lite .tile .fallback{display:none}body.tesla-lite .tile .name{white-space:normal}body.tesla-lite *{animation:none!important;transition:none!important}body.tesla-lite #teslaMode{background:#b91c1c;color:white}</style></head><body class="player-page">
-<header><div class="brand"><img src="icon-180.png" alt="" width="36" height="36"> ANT <b>STREAMS</b></div><div class="spacer"></div><select id="themeSelect" class="theme-switch" aria-label="Theme"><option value="studio">Studio</option><option value="dark">Dark</option><option value="light">iOS Light</option><option value="ghost">Ghost</option><option value="nebula">Nebula</option></select><button class="account" id="teslaMode" type="button" aria-pressed="false">Tesla Mode</button><button class="account" id="account">Connect</button><nav><button class="active" data-tab="home">Home</button><button data-tab="live">Live TV</button><button data-tab="guide">Guide</button><button data-tab="favorites">My List</button><button data-tab="movies">Movies</button><button data-tab="series">Series</button><button data-tab="downloads">Downloads</button></nav></header>
+<header><div class="brand"><img src="icon-180.png" alt="" width="36" height="36"> ANT <b>STREAMS</b></div><div class="spacer"></div><select id="themeSelect" class="theme-switch" aria-label="Theme"><option value="studio">Studio</option><option value="dark">Dark</option><option value="light">iOS Light</option><option value="ghost">Ghost</option><option value="nebula">Nebula</option></select><button class="account" id="teslaMode" type="button" aria-pressed="false">Tesla Mode</button><button class="account" id="account">Connect</button><nav><button class="active" data-tab="home">Home</button><button data-tab="live">Live TV</button><button data-tab="guide">Guide</button><button data-tab="favorites">My List</button><button data-tab="movies">Movies</button><button data-tab="series">TV Shows</button><button data-tab="downloads">Downloads</button></nav></header>
 <main><div id="login"><div class="badge">YOUR PERSONAL STREAM</div><h2>Connect your provider</h2><p style="color:#aaa">Use your authorized Xtream Codes account. Save it securely to your account without connecting first, or connect for this tab only.</p><div id="providers" class="hide"><h3>Saved providers</h3><div id="providerList"></div><div class="actions"><button class="btn ghost" id="newProvider" type="button">＋ New provider</button></div></div><form id="form"><label for="providerLabel">Provider name</label><input id="providerLabel" placeholder="My provider" maxlength="60" autocomplete="off"><label for="server">Server URL</label><input id="server" type="url" placeholder="http://provider.example:port" required autocomplete="off"><label for="user">Username</label><input id="user" required autocomplete="off"><label for="pass">Password</label><input id="pass" type="password" required autocomplete="off"><label for="gateway">HTTPS gateway URL (optional)</label><input id="gateway" type="url" placeholder="https://homepi.your-tailnet.ts.net" autocomplete="off"><p style="color:#aaa;font-size:12px">For HTTP playback, save your provider first and enter your private Tailscale gateway URL. Tailscale must be connected.</p><button class="btn red" id="connect">Connect & Watch</button></form><p id="status">Ready to connect.</p><div id="vault"><p id="acctStatus" role="status">Checking your Ant Streams account…</p><div class="account-links"><a id="acctSignin" class="btn ghost" href="./auth.html">Sign in / Create account</a><button class="btn ghost hide" id="acctSignout" type="button">Sign out</button><button class="btn ghost hide" id="saveProvider" type="button">Save provider & gateway</button><button class="btn ghost hide" id="deleteProvider" type="button">Delete saved provider</button><label class="auto-connect hide" id="autoConnectWrap"><input type="checkbox" id="autoConnect" checked> Auto-connect on sign-in</label></div></div></div>
 <div id="app" class="hide"><div class="hero"><div class="hero-inner"><div class="eyebrow">YOUR ENTERTAINMENT. YOUR WAY.</div><h1 id="heroTitle">Live TV, made yours.</h1><p id="heroDescription">Discover channels, save your favorites, and jump straight into what you love.</p><div class="actions"><button class="btn red" id="browse">▶ Browse Live TV</button><button class="btn ghost" id="mylist">♡ My List</button></div></div></div>
 <div class="content"><div id="searchwrap" class="hide"><input class="searchbar" id="search" type="search" placeholder="Search channels…" autocomplete="off"><p id="count"></p></div><div id="rows"></div><p class="footnote">Ant Streams · Private development preview. Channel availability and playback depend on your provider.</p></div></div></main>
@@ -172,7 +172,7 @@ function renderVersionPicker(root){
  if(g.stream_icon){const img=document.createElement('img');img.src=g.stream_icon;img.alt='';img.loading='lazy';head.append(img)}else{const f=document.createElement('div');f.className='fallback';f.textContent='▶';head.append(f)}
  const meta=document.createElement('div');meta.className='detail-meta';
  const h=document.createElement('h2');h.textContent=g.title;meta.append(h);
- const sub=document.createElement('p');sub.className='muted';sub.textContent=g.versions.length+' versions — pick one:';meta.append(sub);
+ const sub=document.createElement('p');sub.className='muted';sub.textContent=g.kind==='series'?'Available from '+g.versions.length+' sources — pick where to stream from:':g.versions.length+' versions — pick one:';meta.append(sub);
  head.append(meta);root.append(head);
  const wrap=document.createElement('div');wrap.className='episode-list';
  for(const v of g.versions){
@@ -180,6 +180,7 @@ function renderVersionPicker(root){
   const t=document.createElement('span');t.className='episode-title';
   let labelText=String(v.name||'Untitled');
   if(v.kind==='movie'&&v.container_extension)labelText+=' · '+String(v.container_extension).toUpperCase();
+  if(v.kind==='series'){const cat=seriesCategories.find(c=>String(c.category_id)===String(v.category_id));labelText='Source '+(g.versions.indexOf(v)+1)+' · '+labelText+(cat&&cat.category_name?' · '+cat.category_name:'')}
   if(v.kind==='series'&&v.rating)labelText+=' · ★ '+v.rating;
   if(favorites.has(favoriteId(v)))labelText+=' ♥';
   if(lastVersions[g.key]===String(v.stream_id))labelText+=' ✓ Last chosen';
@@ -289,7 +290,7 @@ async function loadSeries(){
   try{
    let result;
    if(gatewayStreams){
-    if(!seriesPath)throw Error('Update the Pi gateway to enable Series.');
+    if(!seriesPath)throw Error('Update the Pi gateway to enable TV Shows — rebuild it with: cd ~/rigatoni-stream-gateway/gateway && docker compose up -d --build');
     const fetchCatalog=async path=>fetchGatewayCatalog(path,'series');
     const requestPath=new URL(seriesPath);if(seriesCategoryMode&&seriesCategory)requestPath.searchParams.set('category_id',seriesCategory);
     result=await fetchCatalog(requestPath.href);
@@ -327,7 +328,7 @@ async function loadSeriesInfo(item){
   try{
    let detail;
    if(gatewayStreams){
-    if(!seriesPath)throw Error('Update the Pi gateway to enable Series.');
+    if(!seriesPath)throw Error('Update the Pi gateway to enable TV Shows — rebuild it with: cd ~/rigatoni-stream-gateway/gateway && docker compose up -d --build');
     const url=new URL(seriesPath+'/info');url.searchParams.set('series_id',id);
     const r=await fetch(url.href,{cache:'no-store',signal:AbortSignal.timeout(60000)});
     if(!r.ok){const failure=await r.json().catch(()=>({}));throw Error(r.status===401?'Reconnect your provider to refresh the series session.':(failure.error==='invalid_series_id'?'This series is no longer available.':failure.error==='provider_connection_failed'?'The provider rejected the series request.':'The gateway could not load this series.')+' (Gateway HTTP '+r.status+')');}
@@ -376,14 +377,24 @@ function renderSeriesDetail(root){
   select.onchange=()=>{seriesSeason=select.value;render()};root.append(select);
  }else seriesSeason=seasons[0];
  const list=d.episodes[seriesSeason]||[];
+ // The same episode listed more than once (another source or format) shows as one row with a source picker.
+ const byNum=new Map(),rows=[];for(const ep of list){const n=Number(ep.episode_num)||0;if(n>0&&byNum.has(n)){byNum.get(n).push(ep);continue}const g=[ep];if(n>0)byNum.set(n,g);rows.push(g)}
+ const playEp=ep=>play({kind:'episode',stream_id:Number(ep.id),name:d.seriesName+' S'+seriesSeason+'E'+ep.episode_num+' — '+(ep.title||''),container_extension:ep.container_extension});
  const wrap=document.createElement('div');wrap.className='episode-list';
- for(const ep of list){
+ for(const group of rows){
+  const ep=group[0];
   const b=document.createElement('div');b.className='episode-row';
   if(ep.stream_icon){const img=document.createElement('img');img.src=ep.stream_icon;img.alt='';img.loading='lazy';b.append(img)}else{const f=document.createElement('span');f.className='episode-fallback';f.textContent='▶';b.append(f)}
-  const t=document.createElement('span');t.className='episode-title';t.textContent='E'+ep.episode_num+' · '+(ep.title||'Episode '+ep.episode_num);b.append(t);
-  if(ep.container_extension!=='m3u8'){const ctl=downloadControl({kind:'episode',streamId:ep.id,ext:ep.container_extension,filename:episodeFilename(d.seriesName,seriesSeason,ep.episode_num,ep.title,ep.container_extension),ticket:(seriesStreams||{})[String(ep.id)],show:d.seriesName,season:seriesSeason});if(ctl)b.append(ctl)}
-  b.onclick=()=>play({kind:'episode',stream_id:Number(ep.id),name:d.seriesName+' S'+seriesSeason+'E'+ep.episode_num+' — '+(ep.title||''),container_extension:ep.container_extension});
-  wrap.append(b);
+  const t=document.createElement('span');t.className='episode-title';t.textContent='E'+ep.episode_num+' · '+(ep.title||'Episode '+ep.episode_num)+(group.length>1?' · '+group.length+' sources':'');b.append(t);
+  if(group.length===1&&ep.container_extension!=='m3u8'){const ctl=downloadControl({kind:'episode',streamId:ep.id,ext:ep.container_extension,filename:episodeFilename(d.seriesName,seriesSeason,ep.episode_num,ep.title,ep.container_extension),ticket:(seriesStreams||{})[String(ep.id)],show:d.seriesName,season:seriesSeason});if(ctl)b.append(ctl)}
+  if(group.length===1){b.onclick=()=>playEp(ep);wrap.append(b);continue}
+  b.className='episode-row episode-multi';b.setAttribute('aria-expanded','false');
+  const picker=document.createElement('div');picker.className='episode-sources hide';picker.style.cssText='margin:0 0 8px 24px';
+  group.forEach((alt,i)=>{const r=document.createElement('div');r.className='episode-row episode-source';const st=document.createElement('span');st.className='episode-title';st.textContent='Source '+(i+1)+' · '+(alt.title||'Episode '+alt.episode_num)+' · '+String(alt.container_extension||'mp4').toUpperCase();r.append(st);
+   if(alt.container_extension!=='m3u8'){const ctl=downloadControl({kind:'episode',streamId:alt.id,ext:alt.container_extension,filename:episodeFilename(d.seriesName,seriesSeason,alt.episode_num,alt.title,alt.container_extension),ticket:(seriesStreams||{})[String(alt.id)],show:d.seriesName,season:seriesSeason});if(ctl)r.append(ctl)}
+   r.onclick=()=>playEp(alt);picker.append(r)});
+  b.onclick=()=>{const open=picker.classList.toggle('hide')===false;b.setAttribute('aria-expanded',String(open))};
+  wrap.append(b,picker);
  }
  root.append(wrap);
 }
@@ -710,6 +721,7 @@ const result=await r.json().catch(()=>({}));if(!r.ok)throw Error(result.error===
 if(typeof result.iptv_session!=='string'||!/^[A-Za-z0-9_-]+$/.test(result.iptv_session)||!Array.isArray(result.channels)||!result.streams)throw Error('Invalid gateway response.');
 for(const [id,path] of Object.entries(result.streams)){if(typeof path!=='string'||!/^\/media\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(path))throw Error('Invalid gateway stream path.');result.streams[id]=gateway.origin+path;}
 for(const c of result.channels){if(c.stream_icon&&/^\/media\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(c.stream_icon))c.stream_icon=gateway.origin+c.stream_icon;else c.stream_icon=''}
+if(result.series_path){if(!/^\/api\/series\/[A-Za-z0-9_-]+$/.test(result.series_path))throw Error('Invalid series catalog path.');result.series_path=gateway.origin+result.series_path;}
 result.iptv_origin=gateway.origin;return result;};
 const busy=value=>['saveProvider','deleteProvider','connect','server','user','pass','gateway','providerLabel','newProvider'].forEach(id=>$(id).disabled=value);
 let settingsSave=null;
