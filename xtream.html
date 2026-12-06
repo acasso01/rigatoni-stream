@@ -30,6 +30,10 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>showTab(b.datas
 function favoriteId(c){return(c.kind==='movie'?'movie:':c.kind==='series'?'series:':'')+String(c.stream_id)}
 // Web IPTV hooks (web/*.js). Each is optional so the player still works if a module fails to load.
 function liveTitle(name){try{return window.AntTitles?window.AntTitles.clean(name):name}catch(e){return name}}
+// Search ignores case, accents, spaces and punctuation, so "spider man" finds "Spider-Man".
+function searchKey(v){return String(v??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,'')}
+const titleKeys=new WeakMap();
+function titleMatches(item,q){const k=searchKey(q);if(!k||!item||typeof item!=='object')return String(item&&item.name||'').toLowerCase().includes(q);let t=titleKeys.get(item);if(t===undefined||t.n!==item.name){t={n:item.name,k:searchKey(item.name)};titleKeys.set(item,t)}return t.k.includes(k)}
 function catSection(c){return c&&c.kind==='movie'?'movies':c&&c.kind==='series'?'series':'live'}
 function catShown(section,id){try{return !window.AntCategories||window.AntCategories.visible(section,String(id))}catch(e){return true}}
 const US_EN_WORDS=new Set(['us','usa','en','eng','english']);
@@ -230,10 +234,20 @@ async function fetchSeriesCategory(catId){
  normalizeSeriesResult(result,seriesPath);
  return result.series;
 }
+// Gateway title search over every category at once (Pi gateway 2026.12.05+); older gateways use the category sweep below.
+async function fetchCatalogSearch(kind,q){
+ const base=kind==='movies'?moviesPath:seriesPath;const url=new URL(base);url.searchParams.set('search',q);
+ const result=await fetchGatewayCatalog(url.href,kind==='movies'?'movie':'series');
+ if(!result||result.search!==true)throw Error('search_unsupported');
+ result.categories=[];
+ if(kind==='movies'){normalizeMovieResult(result,base);movieStreams={...(movieStreams||{}),...result.streams};return result}
+ normalizeSeriesResult(result,base);return result;
+}
 function startSearchSweep(kind,q){
  const token=++searchToken;
  const cats=kind==='movies'?movieCategories:seriesCategories;
- const visibleCats=usOnly&&!teslaLite?cats.filter(isUsEnCategory):cats;
+ // A search covers every category, whatever is selected or hidden.
+ const visibleCats=cats;
  const currentCat=kind==='movies'?movieCategory:seriesCategory;
  const cache=kind==='movies'?movieCatCache:seriesCatCache;
  const currentItems=kind==='movies'?movies:series;
@@ -241,9 +255,24 @@ function startSearchSweep(kind,q){
  const seen=new Set();
  const sweep={kind,query:q,token,done:false,items:[],error:''};
  searchSweep=sweep;
- const match=item=>String(item.name||'').toLowerCase().includes(q);
+ const match=item=>titleMatches(item,q);
  for(const item of currentItems){const key=item.kind+'|'+item.stream_id;if(seen.has(key))continue;seen.add(key);if(match(item))sweep.items.push(item)}
  const pending=visibleCats.filter(c=>String(c.category_id)!==String(currentCat));
+ const health=window.__antGateway&&window.__antGateway.health;
+ if(gatewayStreams&&health&&Array.isArray(health.features)&&health.features.includes('catalog_search')&&searchKey(q).length>=2){
+  // One request searches all categories; wait for typing to pause so the Tesla browser stays responsive.
+  setTimeout(async()=>{
+   if(token!==searchToken)return;
+   try{const result=await fetchCatalogSearch(kind,q);if(token!==searchToken||credentials===null)return;
+    for(const item of result[kind]||[]){const key=item.kind+'|'+item.stream_id;if(seen.has(key))continue;seen.add(key);sweep.items.push(item)}
+    if(result.truncated)sweep.note=' · Showing the first '+(result[kind]||[]).length+' of '+result.total+' matches — type more to narrow it.';
+    sweep.done=true;if(tab===kind&&$('search').value.trim().toLowerCase()===q)render();
+   }catch(e){if(token!==searchToken)return;startCategorySweep()}
+  },350);
+  return sweep;
+ }
+ return startCategorySweep();
+ function startCategorySweep(){
  let next=0;
  const run=async()=>{
   while(next<pending.length){
@@ -268,6 +297,7 @@ function startSearchSweep(kind,q){
  for(let i=0;i<n;i++)workers.push(run());
  Promise.all(workers.map(w=>w.catch(()=>{}))).then(()=>{if(token!==searchToken)return;sweep.done=true;if(tab===kind&&$('search').value.trim().toLowerCase()===q)render()});
  return sweep;
+ }
 }
 async function loadMovies(){
  if(moviesLoading)return moviesLoading;
@@ -444,9 +474,9 @@ function liteBrowse(root){
  if(!q&&!liteCategory[kind]){$('count').textContent='Choose a category or search all categories.';return}
  let items=kind==='movies'?movies:kind==='series'?series:channels;
  if(q&&categoryMode){if(!searchSweep||searchSweep.kind!==kind||searchSweep.query!==q)startSearchSweep(kind,q);items=searchSweep.items}
- items=items.filter(c=>q?String(c.name||'').toLowerCase().includes(q):String(c.category_id)===liteCategory[kind]);
+ items=items.filter(c=>q?titleMatches(c,q):String(c.category_id)===liteCategory[kind]);
  if(kind!=='live')items=groupItems(items);
- $('count').textContent=items.length+' results'+(q&&categoryMode&&!searchSweep.done?' · searching all categories…':'')+(q&&categoryMode&&searchSweep.error?' · some categories unavailable':'');
+ $('count').textContent=items.length+' results'+(q?' in all categories':'')+(q&&categoryMode&&!searchSweep.done?' · searching all categories…':'')+(q&&categoryMode&&searchSweep.error?' · some categories unavailable':'')+(q&&categoryMode&&searchSweep.note||'');
  row(q?'Search results':'Category results',items);
 }
 function render(){
@@ -488,13 +518,13 @@ function render(){
   const catalog=sweeping?searchSweep.items:tab==='movies'?movies:tab==='series'?series:tab==='favorites'?[...channels,...movies,...series]:channels;
   const favGroupKeys=new Set();
   if(tab==='favorites')for(const c of catalog)if(favorites.has(favoriteId(c))&&(c.kind==='movie'||c.kind==='series')){const p=titleParts(c.name);favGroupKeys.add(c.kind+'|'+p.base+'|'+p.year)}
-  let list=catalog.filter(c=>(!q||String(c.name||'').toLowerCase().includes(q))&&(tab!=='favorites'||favorites.has(favoriteId(c))||((c.kind==='movie'||c.kind==='series')&&favGroupKeys.has(c.kind+'|'+titleParts(c.name).base+'|'+titleParts(c.name).year))));
+  let list=catalog.filter(c=>(!q||titleMatches(c,q))&&(tab!=='favorites'||favorites.has(favoriteId(c))||((c.kind==='movie'||c.kind==='series')&&favGroupKeys.has(c.kind+'|'+titleParts(c.name).base+'|'+titleParts(c.name).year))));
   let usEnPass=()=>true;
-  if(usOnly){const catById=new Map();for(const arr of [categories,movieCategories,seriesCategories])for(const c of arr)if(!catById.has(String(c.category_id)))catById.set(String(c.category_id),c);usEnPass=c=>{const cat=catById.get(String(c.category_id));return !!cat&&isUsEnCategory(cat)};list=list.filter(usEnPass)}
-  if(window.AntCategories)list=list.filter(c=>catShown(catSection(c),c.category_id));
+  if(usOnly&&!(q&&tab!=='favorites')){const catById=new Map();for(const arr of [categories,movieCategories,seriesCategories])for(const c of arr)if(!catById.has(String(c.category_id)))catById.set(String(c.category_id),c);usEnPass=c=>{const cat=catById.get(String(c.category_id));return !!cat&&isUsEnCategory(cat)};list=list.filter(usEnPass)}
+  if(window.AntCategories&&!(q&&tab!=='favorites'))list=list.filter(c=>catShown(catSection(c),c.category_id));
   if(tab==='movies'||tab==='series'||tab==='favorites')list=groupItems(list);
   const suffix=tab==='movies'?' matching movies':tab==='series'?' matching series':' matching titles';
-  $('count').textContent=sweeping&&!searchSweep.done?('Searching all categories… '+list.length+' found so far'):list.length+suffix+(sweeping&&searchSweep.error?' · some categories could not be searched':'');
+  $('count').textContent=sweeping&&!searchSweep.done?('Searching all categories… '+list.length+' found so far'):list.length+suffix+(q&&tab!=='favorites'?' in all categories':'')+(sweeping&&searchSweep.error?' · some categories could not be searched':'')+(sweeping&&searchSweep.note||'');
   if(!list.length){const p=document.createElement('p');p.className='empty';p.textContent=sweeping&&!searchSweep.done?'Searching all categories…':sweeping&&searchSweep.error?'Search could not reach every category. '+searchSweep.error:tab==='favorites'?'Tap ♡ on any channel to add it to My List.':tab==='movies'?'Your provider has no matching movies.':tab==='series'?'Your provider has no matching series.':'No channels found.';root.append(p);return}
   if(tab==='favorites'){row('Your Favorites',list);return}
   if(q){row('Search Results',list);return}

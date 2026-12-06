@@ -12,7 +12,7 @@ import {pathToFileURL} from 'node:url';
 import {createTapRegistry,TOKEN as TAP_TOKEN} from './tap.mjs';
 import {xtreamQuery,sanitizeProviderJson,parseM3U,m3uKind,decodeShortEpg,parseXmltv,parseAllowList,hostAllowed,xtreamFromM3u,buildM3uSeries,fmp4Arguments,tsArguments,createLiveTranscoder,trendingTitles} from './iptv.mjs';
 // Shown by /health and the web player's Diagnostics panel. Bump with gateway changes.
-export const GATEWAY_VERSION='2026.11.30-series';
+export const GATEWAY_VERSION='2026.12.05-search';
 
 export function publicAddress(address) {
   if (isIP(address)===4) {
@@ -83,6 +83,8 @@ export async function providerArray(stream,project,{maxBytes=128*1024*1024,maxIt
   }catch(error){stream.destroy();throw error;}
 }
 const shortText=value=>String(value??'').slice(0,512);
+// Search matching ignores case, accents, spaces and punctuation: "spider man" finds "Spider-Man".
+export const searchKey=value=>String(value??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,'');
 export function rewritePlaylist(text,base,register) {
   if(!text.trimStart().startsWith('#EXTM3U'))throw Error('invalid_playlist');
   return text.split(/\r?\n/).map(line=>{
@@ -203,6 +205,27 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     const seasons=Object.keys(episodes).map(n=>({season_number:Number(n),episode_count:episodes[n].length,name:'Season '+n}));
     return json(res,200,{info:{name:sh.name,plot:'',cast:'',director:'',genre:'',releaseDate:'',rating:'',youtube_trailer:'',episode_run_time:'',stream_icon:icon(sh.logo)},seasons,episodes,streams});
   };
+  // Title search across every movie/series category: one full provider list per session (no category_id),
+  // kept as a slim index for 10 minutes so each keystroke is a quick in-memory match. Capped results.
+  const catalogSearch=async(session,kind,raw)=>{
+    const key=searchKey(raw);if(key.length<2||String(raw).length>100)throw Object.assign(Error('invalid_search'),{status:400});
+    session.searchIndex??={};let entry=session.searchIndex[kind];
+    if(!entry||(entry.done&&entry.at<now()-10*60*1000)){
+      entry={at:now(),done:false};session.searchIndex[kind]=entry;
+      const list=kind==='movies'
+        ?session.api('get_vod_streams',c=>({kind:'movie',stream_id:shortText(c.stream_id),name:shortText(c.name),category_id:shortText(c.category_id),stream_icon:'',poster:String(c.stream_icon||'').slice(0,2048),container_extension:/^(mp4|m4v|mov|mkv|avi|webm|ts|m3u8)$/.test(c.container_extension)?c.container_extension:'mp4'}),300000)
+        :session.api('get_series',c=>({kind:'series',stream_id:shortText(c.series_id),name:shortText(c.name),category_id:shortText(c.category_id),poster:String(c.cover||'').slice(0,2048),rating:shortText(c.rating),genre:shortText(c.genre),releaseDate:shortText(c.releaseDate)}),300000);
+      entry.promise=list.then(items=>{entry.done=true;entry.at=now();return items.map(x=>[searchKey(x.name),x])}).catch(error=>{if(session.searchIndex[kind]===entry)delete session.searchIndex[kind];throw error});
+    }
+    const index=await entry.promise,limit=300,hits=[];let total=0;
+    for(const [k,x] of index)if(k.includes(key)){total++;if(hits.length<limit)hits.push({...x})}
+    const streams={};
+    for(const item of hits){
+      if(kind==='movies'&&/^\d+$/.test(item.stream_id)){streams[item.stream_id]=session.register(new URL(session.base+'/movie/'+encodeURIComponent(session.username)+'/'+encodeURIComponent(session.password)+'/'+item.stream_id+'.'+item.container_extension));session.movieKeys??=new Set();session.movieKeys.add(streams[item.stream_id].split('/').at(-1))}
+    }
+    for(const item of hits){const poster=item.poster;delete item.poster;if(poster){try{item.stream_icon=session.register(new URL(poster))}catch{}}}
+    return {search:true,query:String(raw).slice(0,100),total,truncated:total>hits.length,[kind]:hits,...(kind==='movies'?{streams}:{})};
+  };
   const clean=()=>{for(const [id,s] of sessions)if(s.expires<=now()){sessions.delete(id);for(const key of s.compatibleKeys||[])void remux.stop(id+'/'+key)}};
   const json=(res,status,body)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(body))};
   const server=http.createServer(async(req,res)=>{
@@ -216,7 +239,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
     clean();
     try {
       const path=new URL(req.url,'http://localhost').pathname;
-      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus','m3u_series',...(tapEnabled?['audio_tap']:[])],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
+      if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true,service:'rigatoni-gateway',multi_provider:true,downloads:true,server_downloads:downloads.configured,iptv:true,m3u:true,epg:true,engines:['relay','ts','fmp4'],trending:!!tmdbKey,version:GATEWAY_VERSION,...(commit&&/^[0-9a-f]{7,40}$/i.test(commit)?{commit:commit.slice(0,12)}:{}),features:['diagnostics','stream_preempt','probe_wait','x_ant_video','audio_opus','m3u_series','catalog_search',...(tapEnabled?['audio_tap']:[])],transcodes:transcoder.stats(),transcode:{allowed:allowTranscode,probe_fail:probeFailVideo}});
       if(path==='/api/connect'&&req.method==='POST') {
         const auth=req.headers.authorization;
         if(!auth?.startsWith('Bearer ')||auth.length>8192)return json(res,401,{error:'sign_in_required'});
@@ -268,6 +291,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         const query=new URL(req.url,'http://localhost').searchParams;
         const categoryId=query.get('category_id');
         if(categoryId!==null&&!/^\d{1,20}$/.test(categoryId))return json(res,400,{error:'invalid_movie_category'});
+        if(query.has('search'))return json(res,200,await catalogSearch(session,'movies',query.get('search')));
         session.movieCategories??=session.api('get_vod_categories',c=>({category_id:shortText(c.category_id),category_name:shortText(c.category_name)}),10000).catch(error=>{session.movieCategories=null;throw error});
         const categories=await session.movieCategories;
         if(categoryId!==null&&!categories.some(c=>c.category_id===categoryId))return json(res,400,{error:'invalid_movie_category'});
@@ -335,6 +359,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
         const query=new URL(req.url,'http://localhost').searchParams;
         const categoryId=query.get('category_id');
         if(categoryId!==null&&!/^\d{1,20}$/.test(categoryId))return json(res,400,{error:'invalid_series_category'});
+        if(query.has('search'))return json(res,200,await catalogSearch(session,'series',query.get('search')));
         session.seriesCategories??=session.api('get_series_categories',c=>({category_id:shortText(c.category_id),category_name:shortText(c.category_name)}),10000).catch(error=>{session.seriesCategories=null;throw error});
         const categories=await session.seriesCategories;
         if(categoryId!==null&&!categories.some(c=>c.category_id===categoryId))return json(res,400,{error:'invalid_series_category'});
@@ -622,6 +647,7 @@ export function createGateway({supabaseUrl,publicKey,origin='https://acasso01.gi
       return json(res,404,{error:'not_found'});
     } catch(error) {
       if(res.headersSent){res.destroy();return}
+      if(error.status===400&&error.message==='invalid_search')return json(res,400,{error:'invalid_search'});
       const known=['transcoder_busy','invalid_playlist','catalog_too_large','unsafe_target','upstream_timeout','upstream_unavailable','provider_connection_failed','response_too_large','catalog_too_large','invalid_playlist','session_resource_limit','media_probe_failed','media_probe_unavailable','media_probe_timeout','media_probe_extension','media_probe_download','media_probe_invalid','compatibility_busy','compatibility_failed','compatibility_timeout','compatibility_segment_expired','probe_busy'];
       return json(res,['probe_busy','transcoder_busy'].includes(error.message)?429:502,{error:known.includes(error.message)?error.message:'gateway_request_failed'});
     }
