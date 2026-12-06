@@ -284,7 +284,7 @@ assert.ok(sweepRequests.includes('?category_id=10'));
 assert.ok(sweepRequests.includes('?category_id=11'));
 console.log('PASS series category search sweeps all categories with live progress');
 
-// --- US/EN sweep covers only matching categories; repeat searches reuse the cache ---
+// --- Search ignores the US/EN filter (it covers every category); repeat searches reuse the cache ---
 window.__rigatoniClearProvider();
 get('search').value='';
 const usSweepRequests=[];
@@ -295,8 +295,9 @@ get('search').value='From';get('search').oninput();
 for(let i=0;i<100&&!vm.runInContext('searchSweep&&searchSweep.done',context);i++)await new Promise(r=>setTimeout(r,20));
 assert.ok(vm.runInContext('searchSweep&&searchSweep.done',context));
 assert.ok(usSweepRequests.includes('?category_id=10'));
-assert.ok(!usSweepRequests.includes('?category_id=11'));
-assert.equal(cards().length,2);
+assert.ok(usSweepRequests.includes('?category_id=11'),'non-US categories are searched too');
+assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(searchSweep.items.map(i=>i.name))',context)),['From','From Scratch','From Hindi']);
+assert.equal(cards().length,2,'From + From Hindi group as versions');
 assert.match(get('count').textContent,/2 matching series/);
 const requestsBeforeRepeat=usSweepRequests.length;
 get('search').value='';get('search').oninput();await new Promise(r=>setTimeout(r,250));
@@ -306,7 +307,29 @@ assert.ok(vm.runInContext('searchSweep&&searchSweep.done',context));
 assert.equal(usSweepRequests.length,requestsBeforeRepeat);
 assert.equal(cards().length,2);
 assert.match(get('count').textContent,/2 matching series/);
-console.log('PASS US/EN sweep covers only matching categories and the repeat search reuses cached categories');
+console.log('PASS search covers every category even with US/EN only on, and the repeat search reuses cached categories');
+
+// --- Gateway title search (catalog_search): one request for all categories, punctuation-insensitive ---
+window.__rigatoniClearProvider();
+get('search').value='';
+const gwSearchRequests=[];
+context.fetch=async input=>{const url=new URL(input);gwSearchRequests.push(url.search);const category=url.searchParams.get('category_id');
+  if(url.searchParams.has('search'))return new Response(JSON.stringify({search:true,query:url.searchParams.get('search'),total:2,truncated:false,series:[{kind:'series',stream_id:'501',name:'Spider-Man: The Animated Series',category_id:'11',stream_icon:''},{kind:'series',stream_id:'502',name:'Spider Man Unlimited',category_id:'9',stream_icon:''}]}));
+  if(!category)return new Response(JSON.stringify({browse_by_category:true,categories:seriesCategoriesMock,series:[]}));
+  return new Response(JSON.stringify({browse_by_category:true,categories:seriesCategoriesMock,series:sweepSeriesItems[category]||[],category_id:category}))};
+vm.runInContext("credentials={base:'https://provider.example.invalid',user:'dummy',pass:'dummy'};gatewayStreams={};seriesPath='https://homepi.test.ts.net/api/series/test';tab='series';usOnly=true;window.__antGateway={origin:'https://homepi.test.ts.net',health:{features:['catalog_search']}}",context);
+await vm.runInContext('loadSeries()',context);
+const beforeSearch=gwSearchRequests.length;
+get('search').value='spider man';get('search').oninput();
+for(let i=0;i<100&&!vm.runInContext('searchSweep&&searchSweep.done',context);i++)await new Promise(r=>setTimeout(r,20));
+assert.ok(vm.runInContext('searchSweep&&searchSweep.done',context));
+const sent=gwSearchRequests.slice(beforeSearch);
+assert.equal(sent.length,1,'one search request, no per-category sweep');assert.match(sent[0],/search=spider\+man/);
+assert.equal(cards().length,2);assert.match(get('count').textContent,/2 matching series/);
+assert.equal(vm.runInContext("titleMatches({name:'Spider-Man (2002)'},'spiderman')",context),true);
+assert.equal(vm.runInContext("titleMatches({name:'The Amazing Spider‑Man'},'spider man')",context),true);
+vm.runInContext("window.__antGateway=null",context);
+console.log('PASS gateway title search: one request searches every category (US/EN and hidden categories ignored), "spider man" finds "Spider-Man"');
 
 // --- Sweep abort: changing the query mid-sweep drops stale results ---
 window.__rigatoniClearProvider();
