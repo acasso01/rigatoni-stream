@@ -3,7 +3,7 @@ import SwiftUI
 
 // Shared presentation for iPhone and Apple TV: region filtering, display names,
 // category order, and home-shelf ranking. Playback and credentials stay elsewhere.
-// A missing TMDB key is the normal case — shelves still fill from the provider.
+// Trending and recently-added shelves are ranked from the provider catalog.
 
 enum CatalogSection: String, Codable, CaseIterable, Identifiable {
     case live, movies, series
@@ -161,7 +161,9 @@ enum CategoryOrder {
 /// United States versus explicitly foreign category tags.
 /// Two-letter codes count only with a separator (`US|`, `UK:`, `(MX)`).
 /// Longer words such as `USA`, `ENGLISH`, `SPANISH`, and `CANADA` also count
-/// as a leading word. Untagged names are not foreign.
+/// as a leading word. Untagged names remain available because providers often
+/// omit country labels for U.S. catalogs; known foreign labels always win over
+/// a language marker elsewhere in the category name.
 enum CategoryRegion {
     static let usWords: Set<String> = ["USA"]
     static let englishWords: Set<String> = ["ENGLISH", "ENG"]
@@ -179,7 +181,7 @@ enum CategoryRegion {
     static let separatedCodes: [String] = [
         "ENGLISH", "CANADA", "MEXICO", "BRAZIL", "BRASIL", "ARGENTINA", "LATINO", "LATINA", "LATAM",
         "SPANISH", "FRENCH", "GERMAN", "ITALIAN", "PORTUGUESE", "ARABIC", "U.S.A.", "U.S.",
-        "USA", "ENG", "UK", "GB", "CA", "CAN", "MX", "AR", "BR", "DE", "FR", "ES", "IT", "PT",
+        "USA", "ENG", "UK", "GB", "CAN", "MX", "AR", "BR", "DE", "FR", "ES", "IT", "PT",
         "NL", "AU", "NZ", "IN", "PK", "TR", "RU", "PL", "RO", "SE", "NO", "DK", "FI", "JP",
         "KR", "CN", "ZA", "IE", "BE", "CH", "AT", "HU", "CZ", "SK", "UA", "IL", "SA", "AE",
         "PH", "VN", "TH", "MY", "SG", "HK", "TW", "CO", "CL", "PE", "QC", "GR", "EN", "US"
@@ -188,10 +190,19 @@ enum CategoryRegion {
     static func included(_ name: String, unitedStatesOnly: Bool) -> Bool {
         guard unitedStatesOnly else { return true }
         let folded = NameCleaner.fold(name)
-        if hasTag(folded, words: usWords, codes: ["U.S.A.", "U.S.", "USA", "US"]) || isEnglish(folded) { return true }
+        if hasTag(folded, words: usWords, codes: ["U.S.A.", "U.S.", "USA", "US"]) { return true }
         if hasTag(folded, words: foreignWords, codes: separatedCodes.filter { !["U.S.A.", "U.S.", "USA", "US", "ENGLISH", "ENG", "EN"].contains($0) }) { return false }
-        if hasTag(folded, words: englishWords, codes: ["ENGLISH", "ENG", "EN"]) { return true }
+        if isEnglish(folded) { return true }
         return true
+    }
+
+    /// U.S.-market and English-tagged entries sort before untagged catalog
+    /// entries, without excluding a provider title based on missing metadata.
+    static func priority(_ name: String) -> Int {
+        let folded = NameCleaner.fold(name)
+        if hasTag(folded, words: usWords, codes: ["U.S.A.", "U.S.", "USA", "US"]) { return 2 }
+        if isEnglish(folded) { return 1 }
+        return 0
     }
 
     static func isUnitedStates(_ name: String) -> Bool {
@@ -487,6 +498,9 @@ enum ShelfRanking {
         }
         var seen = Set<String>()
         return items.sorted { lhs, rhs in
+            let leftPriority = CategoryRegion.priority(lhs.name)
+            let rightPriority = CategoryRegion.priority(rhs.name)
+            if leftPriority != rightPriority { return leftPriority > rightPriority }
             if lhs.hasPoster != rhs.hasPoster { return lhs.hasPoster && !rhs.hasPoster }
             if lhs.rating != rhs.rating { return lhs.rating > rhs.rating }
             if lhs.added != rhs.added { return lhs.added > rhs.added }
@@ -583,19 +597,19 @@ extension LibraryPreferences {
     func accepts(_ item: CatalogItem, categories: [CatalogCategory]) -> Bool {
         guard visible(item) else { return false }
         let section = CatalogSection(item.kind)
-        guard !item.categoryID.isEmpty else { return true }
-        guard let category = categories.first(where: { $0.id == item.categoryID }) else { return true }
-        if hideNonEnglishCategories, CategoryRegion.isNonEnglish(category.name) { return false }
-        if unitedStatesOnly, CategoryRegion.isEnglish(item.name) { return true }
-        return allows(category, section: section)
+        if !item.categoryID.isEmpty, let category = categories.first(where: { $0.id == item.categoryID }) {
+            if hideNonEnglishCategories, CategoryRegion.isNonEnglish(category.name) { return false }
+            guard allows(category, section: section) else { return false }
+        }
+        return !unitedStatesOnly || CategoryRegion.included(item.name, unitedStatesOnly: true)
     }
     func acceptsSeries(_ item: SeriesItem, categories: [CatalogCategory]) -> Bool {
         guard categoryVisible(item.categoryID, section: .series) else { return false }
-        guard !item.categoryID.isEmpty else { return true }
-        guard let category = categories.first(where: { $0.id == item.categoryID }) else { return true }
-        if hideNonEnglishCategories, CategoryRegion.isNonEnglish(category.name) { return false }
-        if unitedStatesOnly, CategoryRegion.isEnglish(item.name) { return true }
-        return allows(category, section: .series)
+        if !item.categoryID.isEmpty, let category = categories.first(where: { $0.id == item.categoryID }) {
+            if hideNonEnglishCategories, CategoryRegion.isNonEnglish(category.name) { return false }
+            guard allows(category, section: .series) else { return false }
+        }
+        return !unitedStatesOnly || CategoryRegion.included(item.name, unitedStatesOnly: true)
     }
     static func renameKey(section: CatalogSection, role: String, id: String) -> String {
         "\(section.rawValue).\(role).\(id)"
@@ -669,7 +683,7 @@ final class HomeShelfLoader: ObservableObject {
     @Published var recent: [ShelfPoster] = []
     @Published var loading = false
 
-    func load(model: AppModel, tmdbKey: String, previewCategoryLimit: Int? = nil) async {
+    func load(model: AppModel, previewCategoryLimit: Int? = nil) async {
         guard model.providerReady else {
             trendingMovies = []; trendingShows = []; recent = []; loading = false
             return
@@ -681,8 +695,8 @@ final class HomeShelfLoader: ObservableObject {
                 guard let self else { return }
                 let categories = model.catalog.knownCategories(kind: .movies)
                 let visible = partial.filter { model.preferences.accepts($0, categories: categories) }
-                self.trendingMovies = self.rankMovies(visible, tmdb: [], recent: false, model: model)
-                self.recent = self.rankMovies(visible, tmdb: [], recent: true, model: model)
+                self.trendingMovies = self.rankMovies(visible, recent: false, model: model)
+                self.recent = self.rankMovies(visible, recent: true, model: model)
             }
         }
         async let showTask = loadShows(model, categoryLimit: previewCategoryLimit) { [weak self] partial in
@@ -690,33 +704,23 @@ final class HomeShelfLoader: ObservableObject {
                 guard let self else { return }
                 let store = SeriesStore(model: model)
                 let visible = partial.filter { model.preferences.acceptsSeries($0, categories: store.categories) }
-                self.trendingShows = self.rankShows(visible, tmdb: [], recent: false, model: model)
-                let recentShows = self.rankShows(visible, tmdb: [], recent: true, model: model)
+                self.trendingShows = self.rankShows(visible, recent: false, model: model)
+                let recentShows = self.rankShows(visible, recent: true, model: model)
                 self.recent = (self.recent + recentShows).sorted { $0.added > $1.added }.prefix(18).map { $0 }
             }
         }
         let movies = await movieTask
         if Task.isCancelled { return }
-        trendingMovies = rankMovies(movies, tmdb: [], recent: false, model: model)
-        recent = rankMovies(movies, tmdb: [], recent: true, model: model)
+        trendingMovies = rankMovies(movies, recent: false, model: model)
+        recent = rankMovies(movies, recent: true, model: model)
         let shows = await showTask
         if Task.isCancelled { return }
-        trendingShows = rankShows(shows, tmdb: [], recent: false, model: model)
-        let rankedRecentMovies = rankMovies(movies, tmdb: [], recent: true, model: model)
-        let rankedRecentShows = rankShows(shows, tmdb: [], recent: true, model: model)
+        trendingShows = rankShows(shows, recent: false, model: model)
+        let rankedRecentMovies = rankMovies(movies, recent: true, model: model)
+        let rankedRecentShows = rankShows(shows, recent: true, model: model)
         recent = (rankedRecentMovies + rankedRecentShows).sorted { $0.added > $1.added }.prefix(18).map { $0 }
-        // tvOS landing screens should show provider-backed rows immediately;
-        // optional external ranking must not delay the first useful content.
-        guard previewCategoryLimit == nil else { return }
-        async let tmdbMovies = TMDBClient.trendingNames(apiKey: tmdbKey, media: "movie")
-        async let tmdbShows = TMDBClient.trendingNames(apiKey: tmdbKey, media: "tv")
-        let (movieNames, showNames) = await (tmdbMovies, tmdbShows)
-        if Task.isCancelled { return }
-        trendingMovies = rankMovies(movies, tmdb: movieNames, recent: false, model: model)
-        trendingShows = rankShows(shows, tmdb: showNames, recent: false, model: model)
-        let recentMovies = rankMovies(movies, tmdb: [], recent: true, model: model)
-        let recentShows = rankShows(shows, tmdb: [], recent: true, model: model)
-        recent = (recentMovies + recentShows).sorted { $0.added > $1.added }.prefix(18).map { $0 }
+        // Trends are ranked only from the filtered provider catalog. A global
+        // TMDB list delays rendering and can promote foreign-market titles.
     }
 
     private func loadMovies(_ model: AppModel, categoryLimit: Int? = nil,
@@ -758,21 +762,25 @@ final class HomeShelfLoader: ObservableObject {
         return items.filter { model.preferences.acceptsSeries($0, categories: store.categories) }
     }
 
-    private func rankMovies(_ items: [CatalogItem], tmdb: [String], recent: Bool, model: AppModel) -> [ShelfPoster] {
+    private func rankMovies(_ items: [CatalogItem], recent: Bool, model: AppModel) -> [ShelfPoster] {
         let candidates = items.enumerated().map {
-            ShelfRanking.Candidate(index: $0.offset, name: $0.element.name, added: $0.element.added, rating: $0.element.rating, hasPoster: $0.element.poster != nil)
+            ShelfRanking.Candidate(index: $0.offset, name: $0.element.name, added: $0.element.added,
+                                   rating: $0.element.rating,
+                                   hasPoster: $0.element.poster != nil)
         }
-        let indexes = recent ? ShelfRanking.recentlyAdded(candidates) : ShelfRanking.trending(candidates, tmdbTitles: tmdb)
+        let indexes = recent ? ShelfRanking.recentlyAdded(candidates) : ShelfRanking.trending(candidates, tmdbTitles: [])
         return indexes.map { index in
             let item = items[index]
             return ShelfPoster(id: "movie-" + item.scopedID, title: model.preferences.itemTitle(item), caption: PosterCaption.film(year: item.year), poster: item.poster, added: item.added, media: .movie(item))
         }
     }
-    private func rankShows(_ items: [SeriesItem], tmdb: [String], recent: Bool, model: AppModel) -> [ShelfPoster] {
+    private func rankShows(_ items: [SeriesItem], recent: Bool, model: AppModel) -> [ShelfPoster] {
         let candidates = items.enumerated().map {
-            ShelfRanking.Candidate(index: $0.offset, name: $0.element.name, added: $0.element.added, rating: $0.element.rating, hasPoster: $0.element.poster != nil)
+            ShelfRanking.Candidate(index: $0.offset, name: $0.element.name, added: $0.element.added,
+                                   rating: $0.element.rating,
+                                   hasPoster: $0.element.poster != nil)
         }
-        let indexes = recent ? ShelfRanking.recentlyAdded(candidates) : ShelfRanking.trending(candidates, tmdbTitles: tmdb)
+        let indexes = recent ? ShelfRanking.recentlyAdded(candidates) : ShelfRanking.trending(candidates, tmdbTitles: [])
         return indexes.map { index in
             let item = items[index]
             return ShelfPoster(id: "show-" + item.scopedID, title: model.preferences.seriesTitle(item), caption: PosterCaption.series(year: item.year), poster: item.poster, added: item.added, media: .show(item))
@@ -839,21 +847,20 @@ struct PosterShelf: View {
 
 struct LibraryFilterToggles: View {
     @EnvironmentObject private var model: AppModel
-    @AppStorage("rigatoni-tmdb-api-key") private var tmdbKey = ""
     var body: some View {
         Group {
         Toggle(model.preferences.unitedStatesOnly ? "U.S. only" : "Include foreign categories", isOn: Binding(
             get: { model.preferences.unitedStatesOnly },
             set: { model.preferences.unitedStatesOnly = $0; model.savePreferences(invalidateVisibilitySearch: true) }
         ))
-        Text("Hides categories tagged for other countries, such as UK| or Spanish. Categories with no country tag stay visible.")
+        Text("Hides categories explicitly tagged for other countries, such as UK| or Spanish. U.S.-tagged items stay visible; untagged categories stay available and are ranked after U.S./English entries.")
             .font(.footnote).foregroundStyle(.secondary)
         Toggle("Hide non-English categories", isOn: Binding(
             get: { model.preferences.hideNonEnglishCategories },
             set: { model.preferences.hideNonEnglishCategories = $0; model.savePreferences(invalidateVisibilitySearch: true) }
         ))
         .accessibilityIdentifier("hide-non-english-categories")
-        Text("On by default. Hides categories marked Arabic and other non-English languages, including Arabic-script names. EN, ENG, English and untagged categories remain available.")
+        Text("On by default. Hides categories marked Arabic and other non-English languages, including Arabic-script names. English tags are retained unless the category is explicitly foreign.")
             .font(.footnote).foregroundStyle(.secondary)
         Toggle("Clean names", isOn: Binding(
             get: { model.preferences.cleanNames },
@@ -861,9 +868,7 @@ struct LibraryFilterToggles: View {
         ))
         Text("Display-only. Strips country prefixes and tags such as RAW, HD, 4K and 60fps. Provider names are not changed.")
             .font(.footnote).foregroundStyle(.secondary)
-        SecureField("TMDB API key (optional)", text: $tmdbKey)
-            .autocorrectionDisabled()
-        Text("Leave blank to build Trending from your provider’s posters, ratings and added dates. A v3 key uses TMDB’s weekly list, matched to those titles. The key stays on this device.")
+        Text("Trending uses only filtered titles in your provider catalog, ranked by poster availability, rating, U.S./English tags and added date. No global TMDB list is requested.")
             .font(.footnote).foregroundStyle(.secondary)
         }
     }

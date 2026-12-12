@@ -60,7 +60,18 @@ struct TVHistoryRail: View {
     private func reload() {
         records = TVLastWatched.items(model: model).filter { record in
             let kind: LibraryKind = record.kind == "live" ? .live : .movies
-            let visible = record.kind == "series" || model.preferences.visible(CatalogItem(id: record.itemID, name: record.name, kind: kind, fileExtension: record.ext, poster: nil, categoryID: record.categoryID, providerID: record.providerID))
+            let visible: Bool
+            if record.kind == "series" {
+                visible = model.preferences.acceptsSeries(
+                    SeriesItem(id: record.itemID, name: record.name, poster: nil,
+                               providerID: record.providerID, categoryID: record.categoryID),
+                    categories: SeriesStore(model: model).categories)
+            } else {
+                visible = model.preferences.accepts(
+                    CatalogItem(id: record.itemID, name: record.name, kind: kind, fileExtension: record.ext,
+                                poster: nil, categoryID: record.categoryID, providerID: record.providerID),
+                    categories: model.catalog.knownCategories(kind: kind))
+            }
             guard visible else { return false }
             if !onlyInProgress { return true }
             let key = record.progressID ?? (record.kind == "series" ? "series-" + record.itemID : record.itemID)

@@ -130,7 +130,7 @@ final class CatalogPresentationTests: XCTestCase {
         XCTAssertFalse(CategoryRegion.isUnitedStates("UK| BBC ONE"))
         XCTAssertFalse(CategoryRegion.isUnitedStates("SPORTS"))
         XCTAssertTrue(CategoryRegion.isForeign("UK| SKY SPORTS HD"))
-        XCTAssertTrue(CategoryRegion.isForeign("CA| CBC"))
+        XCTAssertFalse(CategoryRegion.isForeign("CA| California Local"), "CA is ambiguous with the U.S. state abbreviation.")
         XCTAssertTrue(CategoryRegion.isForeign("SPANISH MOVIES"))
         XCTAssertTrue(CategoryRegion.isForeign("LATINO | NOVELAS"))
         XCTAssertTrue(CategoryRegion.isForeign("CANADA | NEWS"))
@@ -147,7 +147,7 @@ final class CatalogPresentationTests: XCTestCase {
     }
 
     func testEnglishTagsAreIncludedWithoutMatchingFragments() {
-        for name in ["EN Movies", "en| Movies", "[EN] From", "From (EN)", "Movie en HD", "ENG | Drama", "English Movies", "UK | EN Movies"] {
+        for name in ["EN Movies", "en| Movies", "[EN] From", "From (EN)", "Movie en HD", "ENG | Drama", "English Movies"] {
             XCTAssertTrue(CategoryRegion.isUnitedStates(name), name)
             XCTAssertTrue(CategoryRegion.included(name, unitedStatesOnly: true), name)
         }
@@ -155,24 +155,59 @@ final class CatalogPresentationTests: XCTestCase {
             XCTAssertFalse(CategoryRegion.isEnglish(name), name)
         }
         XCTAssertFalse(CategoryRegion.included("UK | BBC", unitedStatesOnly: true))
+        XCTAssertFalse(CategoryRegion.included("UK | EN Movies", unitedStatesOnly: true))
     }
 
-    func testEnglishTitlesOverrideRegionButRespectManualHiding() {
+    func testForeignCategoriesAreExcludedEvenWhenTitlesLookEnglish() {
         let categories = [CatalogCategory(id: "uk", name: "UK | Mixed")]
         let channel = CatalogItem(id: "en-live", name: "News EN", kind: .live, fileExtension: "ts", poster: nil, categoryID: "uk")
         let movie = CatalogItem(id: "en-movie", name: "Movie (EN)", kind: .movies, fileExtension: "mp4", poster: nil, categoryID: "uk")
         let show = SeriesItem(id: "en-show", name: "From EN", poster: nil, categoryID: "uk")
         var preferences = LibraryPreferences()
         preferences.unitedStatesOnly = true
-        XCTAssertTrue(preferences.accepts(channel, categories: categories))
-        XCTAssertTrue(preferences.accepts(movie, categories: categories))
-        XCTAssertTrue(preferences.acceptsSeries(show, categories: categories))
+        XCTAssertFalse(preferences.accepts(channel, categories: categories))
+        XCTAssertFalse(preferences.accepts(movie, categories: categories))
+        XCTAssertFalse(preferences.acceptsSeries(show, categories: categories))
+        XCTAssertTrue(preferences.accepts(CatalogItem(id: "sports", name: "Basketball", kind: .live, fileExtension: "ts", poster: nil, categoryID: "unknown"), categories: categories))
+        XCTAssertFalse(preferences.acceptsSeries(SeriesItem(id: "us-show", name: "US| From", poster: nil, categoryID: "uk"), categories: categories))
         preferences.hiddenChannels.insert(channel.scopedID)
         preferences.hiddenMovieCategories.insert("uk")
         preferences.hiddenSeriesCategories.insert("uk")
         XCTAssertFalse(preferences.accepts(channel, categories: categories))
         XCTAssertFalse(preferences.accepts(movie, categories: categories))
         XCTAssertFalse(preferences.acceptsSeries(show, categories: categories))
+    }
+
+
+    func testUSFilteringAcrossLiveMoviesAndShowsKeepsUntaggedAndCalifornia() {
+        let categories = [
+            CatalogCategory(id: "us", name: "US | Premium"),
+            CatalogCategory(id: "uk", name: "UK | Mixed EN"),
+            CatalogCategory(id: "ca", name: "CA | California Local"),
+            CatalogCategory(id: "unknown", name: "Entertainment")
+        ]
+        let live = [
+            CatalogItem(id: "l1", name: "US| Local News", kind: .live, fileExtension: "ts", poster: nil, categoryID: "us"),
+            CatalogItem(id: "l2", name: "News EN", kind: .live, fileExtension: "ts", poster: nil, categoryID: "uk"),
+            CatalogItem(id: "l3", name: "California News", kind: .live, fileExtension: "ts", poster: nil, categoryID: "ca"),
+            CatalogItem(id: "l4", name: "Sports", kind: .live, fileExtension: "ts", poster: nil, categoryID: "unknown")
+        ]
+        let movies = [
+            CatalogItem(id: "m1", name: "US| Film", kind: .movies, fileExtension: "mp4", poster: nil, categoryID: "us"),
+            CatalogItem(id: "m2", name: "Film EN", kind: .movies, fileExtension: "mp4", poster: nil, categoryID: "uk"),
+            CatalogItem(id: "m3", name: "California Film", kind: .movies, fileExtension: "mp4", poster: nil, categoryID: "ca"),
+            CatalogItem(id: "m4", name: "Drama", kind: .movies, fileExtension: "mp4", poster: nil, categoryID: "unknown")
+        ]
+        let shows = [
+            SeriesItem(id: "s1", name: "US| Show", poster: nil, categoryID: "us"),
+            SeriesItem(id: "s2", name: "Show EN", poster: nil, categoryID: "uk"),
+            SeriesItem(id: "s3", name: "California Show", poster: nil, categoryID: "ca"),
+            SeriesItem(id: "s4", name: "Comedy", poster: nil, categoryID: "unknown")
+        ]
+        let preferences = LibraryPreferences()
+        XCTAssertEqual(live.filter { preferences.accepts($0, categories: categories) }.map(\.id), ["l1", "l3", "l4"])
+        XCTAssertEqual(movies.filter { preferences.accepts($0, categories: categories) }.map(\.id), ["m1", "m3", "m4"])
+        XCTAssertEqual(shows.filter { preferences.acceptsSeries($0, categories: categories) }.map(\.id), ["s1", "s3", "s4"])
     }
 
     func testNonEnglishCategoriesAreAutomaticallyHiddenAndCanBeRestored() throws {
@@ -253,7 +288,7 @@ final class CatalogPresentationTests: XCTestCase {
         XCTAssertEqual(LibraryPreferences.read(key: key).progress["7"]?.seconds, 125)
     }
 
-    func testCategorySelectionsArePerSectionAndNewCategoriesDefaultHiddenAfterCustomization() throws {
+    func testCategorySelectionsArePerSectionAndNewCategoriesStayVisibleAfterRefresh() throws {
         var preferences = LibraryPreferences()
         preferences.observeCategories([CatalogCategory(id: "old", name: "News")], section: .live)
         preferences.setSection("old", section: .live, visible: false)
@@ -264,10 +299,10 @@ final class CatalogPresentationTests: XCTestCase {
             CatalogCategory(id: "old", name: "News"),
             CatalogCategory(id: "new", name: "Sports")
         ], section: .live)
-        XCTAssertFalse(preferences.categoryVisible("new", section: .live))
+        XCTAssertTrue(preferences.categoryVisible("new", section: .live))
         XCTAssertTrue(preferences.categoryVisible("new", section: .movies))
         let restored = try JSONDecoder().decode(LibraryPreferences.self, from: JSONEncoder().encode(preferences))
-        XCTAssertFalse(restored.categoryVisible("new", section: .live))
+        XCTAssertTrue(restored.categoryVisible("new", section: .live))
         XCTAssertFalse(restored.categoryVisible("old", section: .live))
         preferences.resetCategorySection(.live)
         XCTAssertTrue(preferences.categoryVisible("new", section: .live))
@@ -285,6 +320,15 @@ final class CatalogPresentationTests: XCTestCase {
         XCTAssertEqual(ShelfRanking.trending(items, tmdbTitles: []), [3, 0, 1])
         XCTAssertEqual(ShelfRanking.trending(items, tmdbTitles: ["Fresh Movie", "Missing Title", "Old Movie (2020)"]), [1, 0])
         XCTAssertEqual(ShelfRanking.normalize("Old Movie (2020)"), "old movie")
+    }
+
+    func testProviderShelfRanksUSAndEnglishItemsAheadOfUntaggedTitles() {
+        let items = [
+            ShelfRanking.Candidate(index: 0, name: "Untyped Drama", added: 100, rating: 10, hasPoster: true),
+            ShelfRanking.Candidate(index: 1, name: "EN| English Drama", added: 1, rating: 1, hasPoster: false),
+            ShelfRanking.Candidate(index: 2, name: "US| U.S. Drama", added: 1, rating: 0.1, hasPoster: false)
+        ]
+        XCTAssertEqual(ShelfRanking.trending(items, tmdbTitles: []), [2, 1, 0])
     }
 
     func testTMDBParserAndProviderFields() {

@@ -31,7 +31,6 @@ private struct TVHomeBody: View {
     @ObservedObject var model: AppModel
     @Binding var playing: CatalogItem?
     @StateObject private var shelves = HomeShelfLoader()
-    @AppStorage("rigatoni-tmdb-api-key") private var tmdbKey = ""
     @State private var openedShow: SeriesItem?
     @State private var showDetail = false
 
@@ -54,8 +53,8 @@ private struct TVHomeBody: View {
                     if shelves.loading && shelves.trendingMovies.isEmpty && shelves.trendingShows.isEmpty {
                         ProgressView("Loading posters…")
                     }
-                    PosterShelf(title: "Trending this week, Movies", posters: shelves.trendingMovies, width: 230) { open($0) }
-                    PosterShelf(title: "Trending this week, Shows", posters: shelves.trendingShows, width: 230) { open($0) }
+                    PosterShelf(title: "Popular in your catalog · Movies", posters: shelves.trendingMovies, width: 230) { open($0) }
+                    PosterShelf(title: "Popular in your catalog · Shows", posters: shelves.trendingShows, width: 230) { open($0) }
                     PosterShelf(title: "Recently added", posters: shelves.recent, width: 230) { open($0) }
                     TVHistoryRail(title: "Continue watching", onlyInProgress: true, hidesWhenEmpty: true)
                     TVHistoryRail()
@@ -83,9 +82,9 @@ private struct TVHomeBody: View {
             .padding(.bottom, 60)
         }
         .background { StreamBackdrop() }
-        .task(id: "\(model.libraryRevision)-\(tmdbKey.hashValue)") {
+        .task(id: "\(model.libraryRevision)") {
             await store.loadCategories()
-            await shelves.load(model: model, tmdbKey: tmdbKey, previewCategoryLimit: 3)
+            await shelves.load(model: model, previewCategoryLimit: 3)
         }
         .navigationDestination(isPresented: $showDetail) {
             if let openedShow {

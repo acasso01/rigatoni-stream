@@ -713,7 +713,7 @@ struct LibraryPreferences: Codable {
     var progress: [String: MovieProgress] = [:]
     var categoryOrder: [String: [String]] = [:]
     var renames: [String: String] = [:]
-    /// On hides categories explicitly tagged for another country. Untagged categories stay.
+    /// Hides categories explicitly tagged for another country. Unknown/untagged categories stay available.
     var unitedStatesOnly: Bool = true
     /// Automatically hide categories explicitly marked as non-English.
     var hideNonEnglishCategories: Bool = true
@@ -794,16 +794,10 @@ struct LibraryPreferences: Codable {
     @discardableResult mutating func observeCategories(_ categories: [CatalogCategory], section: CatalogSection) -> Bool {
         let current = Set(categories.map(\.id))
         let previous = knownCategoryIDs[section.rawValue] ?? []
-        var changed = current != previous
-        if customizedCategorySections.contains(section.rawValue) {
-            let newlyDiscovered = current.subtracting(previous)
-            changed = changed || !newlyDiscovered.isEmpty
-            switch section {
-            case .live: hiddenLiveCategories.formUnion(newlyDiscovered)
-            case .movies: hiddenMovieCategories.formUnion(newlyDiscovered)
-            case .series: hiddenSeriesCategories.formUnion(newlyDiscovered)
-            }
-        }
+        let changed = current != previous
+        // New categories inherit automatic region/language filtering and stay
+        // visible by default. Explicit user hidden IDs remain stable across
+        // provider refreshes without silently hiding every newly added row.
         knownCategoryIDs[section.rawValue] = current
         return changed
     }

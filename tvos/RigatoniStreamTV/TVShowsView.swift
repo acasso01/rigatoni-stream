@@ -70,7 +70,7 @@ private struct TVSeriesBrowser: View {
                     allLoading = true
                     allProgress = ""
                     defer { if !Task.isCancelled { allLoading = false } }
-                    let loaded = await store.loadPreviewSeries(categoryLimit: 6) { items, progress in
+                    let loaded = await store.loadAllSeries { items, progress in
                         guard !Task.isCancelled else { return }
                         allSeries = items
                         allProgress = progress

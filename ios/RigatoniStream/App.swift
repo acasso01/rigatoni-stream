@@ -13,7 +13,10 @@ struct RigatoniStreamApp: App {
             Group {
                 if model.starting { ProgressView("Opening Ant Streams…") }
                 else if model.providerReady || demoMode {
-                    MobileRootView().id(model.vault.selectedID)
+                    MobileRootView()
+                        .environmentObject(model)
+                        .environmentObject(model.catalog)
+                        .id(model.vault.selectedID)
                 } else if model.needsProviderSetup { ProviderSetupView() }
                 else { ProviderWelcomeView() }
             }
@@ -119,7 +122,7 @@ struct ProviderSetupView: View {
                     Text("The provider login is saved in this device's Keychain only. Playback connects directly to the provider server. No Ant Streams account or gateway is required.").font(.footnote).foregroundStyle(.secondary)
                 }.textFieldStyle(.roundedBorder).padding(28).padding(.top, 35)
             }.background { StreamBackdrop() }
-            .sheet(isPresented: $showAccount) { LoginView() }
+            .sheet(isPresented: $showAccount) { LoginView().environmentObject(model) }
         }
     }
 }
@@ -323,7 +326,7 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .toolbar { Button("Done") { dismiss() }.disabled(model.busy) }
             .sheet(isPresented: $providers) { ProviderManagerView() }
-            .sheet(isPresented: $showAccount) { LoginView() }
+            .sheet(isPresented: $showAccount) { LoginView().environmentObject(model) }
             .sheet(isPresented: $addingProvider) { AddLocalProviderSheet() }
             .confirmationDialog(model.signedIn ? "Delete your saved provider and gateway from your account?" : "Remove this provider from this device?", isPresented: $deleting, titleVisibility: .visible) {
                 Button(model.signedIn ? "Delete settings" : "Remove provider", role: .destructive) { Task { await model.deleteSettings() } }

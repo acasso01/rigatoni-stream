@@ -48,7 +48,13 @@ struct MobileRootView: View {
                 case .search: GlobalSearchView()
                 case .settings: SettingsView()
                 }
-            }.id(appearance).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            // This subtree is replaced when the appearance changes. Keep the
+            // models available to its async tasks after that replacement.
+            .environmentObject(model)
+            .environmentObject(model.catalog)
+            .id(appearance)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .safeAreaInset(edge: .bottom, spacing: 8) {
             HStack(spacing: 2) {
@@ -90,9 +96,16 @@ struct MobileRootView: View {
                     }
                 }.navigationTitle("Ant Streams")
                     .toolbar { Button("Done") { more = false } }
-            }.presentationDetents([.medium, .large])
+            }
+            .environmentObject(model)
+            .environmentObject(model.catalog)
+            .presentationDetents([.medium, .large])
         }
-        .sheet(isPresented: $model.settingsVisible) { SettingsView() }
+        .sheet(isPresented: $model.settingsVisible) {
+            SettingsView()
+                .environmentObject(model)
+                .environmentObject(model.catalog)
+        }
         .overlay(alignment: .top) {
             if demoMode {
                 HStack {
@@ -154,9 +167,16 @@ enum MobileRecords {
                     providerID: item.providerID)
     }
     static func visible(_ record: SavedRecord, model: AppModel) -> Bool {
-        record.kind == "series" || record.kind == "episode" || model.preferences.visible(
+        if record.kind == "series" || record.kind == "episode" {
+            return model.preferences.acceptsSeries(
+                SeriesItem(id: record.itemID, name: record.name, poster: nil,
+                           providerID: record.providerID, categoryID: record.categoryID),
+                categories: [])
+        }
+        return model.preferences.accepts(
             CatalogItem(id: record.itemID, name: record.name, kind: record.kind == "live" ? .live : .movies,
-                        fileExtension: record.ext, poster: nil, categoryID: record.categoryID, providerID: record.providerID))
+                        fileExtension: record.ext, poster: nil, categoryID: record.categoryID, providerID: record.providerID),
+            categories: model.catalog.knownCategories(kind: record.kind == "live" ? .live : .movies))
     }
     static func watched(_ item: CatalogItem, episode: Bool, model: AppModel) {
         guard let key = key(model, history: true) else { return }
@@ -187,7 +207,6 @@ struct MobileHomeView: View {
     @AppStorage("ant-demo-mode") private var demoMode = false
     let select: (MobileSection) -> Void
     @StateObject private var shelves = HomeShelfLoader()
-    @AppStorage("rigatoni-tmdb-api-key") private var tmdbKey = ""
     @State private var categories: [CatalogCategory] = []
     @State private var error = ""
     @State private var retry = 0
@@ -222,8 +241,8 @@ struct MobileHomeView: View {
                         if shelves.loading && shelves.trendingMovies.isEmpty && shelves.trendingShows.isEmpty {
                             ProgressView("Loading posters…")
                         }
-                        PosterShelf(title: "Trending this week, Movies", posters: shelves.trendingMovies, width: 148) { open($0) }
-                        PosterShelf(title: "Trending this week, Shows", posters: shelves.trendingShows, width: 148) { open($0) }
+                        PosterShelf(title: "Popular in your catalog · Movies", posters: shelves.trendingMovies, width: 148) { open($0) }
+                        PosterShelf(title: "Popular in your catalog · Shows", posters: shelves.trendingShows, width: 148) { open($0) }
                         PosterShelf(title: "Recently added", posters: shelves.recent, width: 148) { open($0) }
                         MobileSavedContent(history: true, shelfTitle: "Continue watching", onlyInProgress: true, horizontal: true)
                         MobileSavedContent(history: true, shelfTitle: "Last watched", horizontal: true)
@@ -236,17 +255,17 @@ struct MobileHomeView: View {
             }.background { StreamBackdrop() }
                 .navigationTitle("Ant Streams").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button { model.settingsVisible = true } label: { Image(systemName: "person.crop.circle") }.accessibilityLabel("Account settings") }
-                .task(id: "\(model.libraryRevision)-\(retry)-\(tmdbKey.hashValue)") {
+                .task(id: "\(model.libraryRevision)-\(retry)") {
                     categories = []; error = ""
                     guard model.providerReady, !demoMode else {
-                        await shelves.load(model: model, tmdbKey: "")
+                        await shelves.load(model: model)
                         return
                     }
                     do {
                         let loaded = try await model.catalog.categories(kind: .live, model: model)
                         try Task.checkCancellation(); categories = loaded
                     } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-                    await shelves.load(model: model, tmdbKey: tmdbKey)
+                    await shelves.load(model: model)
                 }
                 .fullScreenCover(item: $playing) { CatalogDestination(item: $0) }
                 .sheet(item: $openedShow) { series in

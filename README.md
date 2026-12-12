@@ -16,3 +16,8 @@ Interactive IPTV PWA design preview. No live streams, provider accounts, or copy
 - `icon-*.png`, `icon.svg` — app icons
 
 Movies are loaded on demand from the provider’s VOD catalog through the private gateway, with bounded category paging, search, movie favorites, posters and byte-range seeking. Save provider & gateway stores the gateway as a non-secret Supabase user preference; existing provider credentials stay in the encrypted provider-vault function. Rebuild the Pi gateway to enable the movie endpoint.
+
+
+## Native catalog behavior
+
+The iOS and tvOS apps share provider catalog and filtering code in `ios/RigatoniStream`. See [iOS catalog notes](ios/README.md#catalog-filters-home-shelves-and-tv-shows) and [tvOS catalog notes](tvos/README.md#us-catalog-filtering-and-tv-shows) for U.S./language filtering, provider-only home shelves, series loading, regression coverage and test limits. The Raspberry Pi gateway remains a transport/playback relay and does not rewrite provider categories; personal filtering preferences stay on each device.

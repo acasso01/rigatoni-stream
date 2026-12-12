@@ -653,15 +653,9 @@ private struct TVPreviewSurface: UIViewRepresentable {
 enum TVGuideIndex {
     static func channels(_ items: [CatalogItem], categories: [CatalogCategory],
                          preferences: LibraryPreferences, pinned: Set<String>) -> [CatalogItem] {
-        let known = Set(categories.map(\.id))
-        let allowed = Set(categories.filter { preferences.allows($0, section: .live) }.map(\.id))
-        let nonEnglish = Set(categories.filter { preferences.hideNonEnglishCategories && CategoryRegion.isNonEnglish($0.name) }.map(\.id))
         var first: [CatalogItem] = []
         var rest: [CatalogItem] = []
-        for item in items where preferences.visible(item) {
-            guard !nonEnglish.contains(item.categoryID) else { continue }
-            guard item.categoryID.isEmpty || !known.contains(item.categoryID) || allowed.contains(item.categoryID)
-                    || (preferences.unitedStatesOnly && CategoryRegion.isEnglish(item.name)) else { continue }
+        for item in items where preferences.accepts(item, categories: categories) {
             if pinned.contains(item.scopedID) { first.append(item) } else { rest.append(item) }
         }
         return first + rest

@@ -77,7 +77,17 @@ struct TVSavedView: View {
     private func reload() {
         notice = ""
         favorites = TVFavorites.items(model: model).filter { record in
-            record.kind == "series" || model.preferences.visible(CatalogItem(id: record.itemID, name: record.name, kind: record.kind == "live" ? .live : .movies, fileExtension: record.ext, poster: nil, categoryID: record.categoryID))
+            if record.kind == "series" {
+                return model.preferences.acceptsSeries(
+                    SeriesItem(id: record.itemID, name: record.name, poster: nil,
+                               providerID: record.providerID, categoryID: record.categoryID),
+                    categories: SeriesStore(model: model).categories)
+            }
+            let kind: LibraryKind = record.kind == "live" ? .live : .movies
+            return model.preferences.accepts(
+                CatalogItem(id: record.itemID, name: record.name, kind: kind, fileExtension: record.ext,
+                            poster: nil, categoryID: record.categoryID, providerID: record.providerID),
+                categories: model.catalog.knownCategories(kind: kind))
         }
     }
 

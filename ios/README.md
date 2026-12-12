@@ -113,3 +113,12 @@ Guide and Settings → Live TV Guide both offer **Refresh EPG** for direct provi
 Category browsing in Guide and the Live TV/Movie category browser uses a compact button opening a searchable vertical sheet. Existing category pins and hidden-content filters still apply. The sheet follows the selected theme. Guide refresh does not change provider settings, favorites, hidden channels/categories, playback, or the selected category.
 
 On-device checks: refresh while watching a channel; refresh with the provider offline and retry after reconnecting; confirm favorites/hidden content remain unchanged; search/select a category under each theme. No provider credentials are included in automated tests.
+
+
+## Catalog filters, home shelves and TV Shows
+
+The iPhone and Apple TV apps share the same category preferences and filtering rules. U.S. only removes explicitly tagged foreign categories, and Hide non-English categories removes language/script-labeled categories. Unknown and untagged categories stay available because provider category names are often incomplete; U.S./English tags are prioritized in popular shelves. Preferences and manually hidden category IDs persist per library across catalog refreshes. Newly discovered categories stay visible until manually hidden. Search, browse lists, home shelves, the Apple TV guide and saved/history records use the shared item filter. Bulk select/hide/show controls are in the existing category customization screen.
+
+Home popular shelves are limited to titles in the active provider catalog. They are ranked locally from artwork availability, provider rating, U.S./English tags and provider added dates; the app no longer requests a global TMDB trending list. Apple TV All Shows and Recently Added use the complete cached catalog when available and otherwise publish results progressively while indexing enabled categories. Series category results, search, grouping, seasons and episodes share the same filtering path.
+
+Automated regression coverage exercises U.S./foreign/unknown category filtering for Live TV, Movies and Shows, category preference persistence across provider refresh, local popular shelf ranking, show grouping and playback URL construction. Synthetic test catalog counts are 4 before and 3 after per media type in the regional fixture. Provider-specific counts and real subscription playback require a configured authorized provider and are not reported as tested by the fixture suite.

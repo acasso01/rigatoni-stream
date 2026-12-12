@@ -242,11 +242,12 @@ final class SeriesStore: ObservableObject {
                 throw AppFailure("The provider returned an invalid series list.")
             }
             try Task.checkCancellation()
-            series = Self.parseSeries(rows, providerID: tag, fallbackCategoryID: categoryID)
-            model.catalog.cacheSeries(series, categoryID: categoryID)
+            let loaded = Self.parseSeries(rows, providerID: tag, fallbackCategoryID: categoryID)
+            model.catalog.cacheSeries(loaded, categoryID: categoryID)
             if model.libraryMode == .separate, model.provider.kind == .xtream {
-                await PersistentCatalogIndex.shared.storeSeries(series, scope: model.catalogCacheScope, categoryID: categoryID, provider: model.provider)
+                await PersistentCatalogIndex.shared.storeSeries(loaded, scope: model.catalogCacheScope, categoryID: categoryID, provider: model.provider)
             }
+            series = SeriesSearchScope.visible(loaded, categories: categories, preferences: model.preferences)
         } catch {
             guard !Task.isCancelled else { return }
             self.error = error.localizedDescription
@@ -265,6 +266,19 @@ final class SeriesStore: ObservableObject {
             guard !Task.isCancelled else { return [] }
         }
         let allowed = SeriesSearchScope.categories(categories, preferences: model.preferences)
+        if model.libraryMode == .separate, model.provider.kind == .xtream,
+           let cached = await PersistentCatalogIndex.shared.loadSeriesSnapshot(
+                scope: model.catalogCacheScope, categoryIDs: allowed.map(\.id)) {
+            guard !Task.isCancelled else { return [] }
+            model.catalog.cacheFullSeries(cached)
+            for category in allowed {
+                model.catalog.cacheSeries(cached.filter { $0.categoryID == category.id }, categoryID: category.id)
+            }
+            let visible = SeriesSearchScope.visible(cached, categories: categories, preferences: model.preferences)
+            series = visible
+            update?(visible, "From saved catalog")
+            return visible
+        }
         let selected = Array(allowed.prefix(max(1, categoryLimit)))
         guard !selected.isEmpty else { update?([], ""); return [] }
 
@@ -272,7 +286,11 @@ final class SeriesStore: ObservableObject {
         defer { if !Task.isCancelled { loading = false } }
         var batches: [Int: [SeriesItem]] = [:]
         var missing: [(Int, CatalogCategory)] = []
-        for (index, category) in selected.enumerated() {
+        // An empty or stale leading category must not make the TV Shows page
+        // look empty while later provider categories contain shows. Inspect a
+        // bounded first set of categories while publishing partial results.
+        let previewCategories = Array(allowed.prefix(min(allowed.count, max(selected.count, 18))))
+        for (index, category) in previewCategories.enumerated() {
             if let cached = model.catalog.cachedSeries(categoryID: category.id) { batches[index] = cached }
             else if model.libraryMode == .separate, model.provider.kind == .xtream,
                     let cached = await PersistentCatalogIndex.shared.loadSeries(scope: model.catalogCacheScope, categoryID: category.id) {
@@ -285,8 +303,8 @@ final class SeriesStore: ObservableObject {
             let flattened = batches.keys.sorted().flatMap { batches[$0] ?? [] }.filter { seen.insert($0.scopedID).inserted }
             return SeriesSearchScope.visible(flattened, categories: categories, preferences: model.preferences)
         }
-        var completed = selected.count - missing.count
-        update?(merged(), "\(completed) of \(selected.count) preview categories")
+        var completed = previewCategories.count - missing.count
+        update?(merged(), "\(completed) of \(previewCategories.count) preview categories")
         guard !missing.isEmpty else { series = merged(); return series }
 
         let requests: [(Int, String, String, Provider?, UUID?)] = missing.map { index, category in
@@ -324,7 +342,7 @@ final class SeriesStore: ObservableObject {
                 }
                 let partial = merged()
                 series = partial
-                update?(partial, "\(completed) of \(selected.count) preview categories")
+                update?(partial, "\(completed) of \(previewCategories.count) preview categories")
                 if next < requests.count { enqueue(requests[next]); next += 1 }
             }
         }
@@ -686,11 +704,7 @@ enum SeriesSearchScope {
     }
 
     static func visible(_ items: [SeriesItem], categories: [CatalogCategory], preferences: LibraryPreferences) -> [SeriesItem] {
-        let allowed = Set(self.categories(categories, preferences: preferences).map(\.id))
-        return merge([items.filter { item in
-            if item.categoryID.isEmpty { return preferences.acceptsSeries(item, categories: categories) }
-            return allowed.contains(item.categoryID)
-        }])
+        merge([items.filter { preferences.acceptsSeries($0, categories: categories) }])
     }
 
     static func matching(_ items: [SeriesItem], query: String, categories: [CatalogCategory], preferences: LibraryPreferences) -> [SeriesItem] {
