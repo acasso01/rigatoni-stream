@@ -135,7 +135,7 @@ struct TVDemoModeView: View {
 
                     Button(demoAccount.signedIn ? "Demo account settings" : "Sign in to demo") {
                         if demoAccount.signedIn { showDemoAccount = true }
-                        else { demoAccount.signedIn = true }
+                        else { demoAccount.signIn(); showDemoAccount = true }
                     }
                         .buttonStyle(.bordered)
                     Button("Exit Demo") { onExit() }

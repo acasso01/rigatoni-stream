@@ -4,6 +4,16 @@ import SwiftUI
 @MainActor final class DemoAccount: ObservableObject {
     static let email = "reviewer@example.com"
     @Published var signedIn = false
+    @Published private(set) var filledEmail = ""
+    private var filledPassword = ""
+
+    func signIn() {
+        filledEmail = Self.email
+        filledPassword = "demo-preview"
+        guard filledEmail == Self.email, !filledPassword.isEmpty else { return }
+        signedIn = true
+        filledPassword = ""
+    }
 }
 
 struct DemoAccountView: View {
@@ -21,7 +31,7 @@ struct DemoAccountView: View {
                     Text("Demo account deleted successfully.")
                 } else if account.signedIn {
                     Section("Demo account") {
-                        Text("Signed in as \(DemoAccount.email)")
+                        Text("Signed in as \(account.filledEmail)")
                         Text("This demo account is local to the device.")
                     }
                     Section("Delete account") {

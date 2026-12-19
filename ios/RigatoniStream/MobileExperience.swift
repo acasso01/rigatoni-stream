@@ -120,7 +120,7 @@ struct MobileRootView: View {
                     Spacer()
                     Button(demoAccount.signedIn ? "Demo account settings" : "Sign in to demo") {
                         if demoAccount.signedIn { showDemoAccount = true }
-                        else { demoAccount.signedIn = true }
+                        else { demoAccount.signIn(); showDemoAccount = true }
                     }
                     Button("Exit Demo") { demoMode = false }
                 }
