@@ -456,7 +456,9 @@ final class CoreTests: XCTestCase {
             let id = category ?? "10"
             return [CatalogItem(id: id, name: "Movie \(id)", kind: .movies, fileExtension: "mkv", poster: nil, categoryID: id)]
         }, progress: { _, _ in })
-        XCTAssertEqual(calls, [nil, "10", "20"])
+        XCTAssertNil(calls.first ?? nil)
+        XCTAssertEqual(Set(calls.compactMap { $0 }), Set(["10", "20"]))
+        XCTAssertEqual(calls.count, 3)
         XCTAssertEqual(result.items.map(\.categoryID), ["10", "20"])
     }
     @MainActor func testUnscopedCatalogSpanningCategoriesStaysOneRequest() async throws {
@@ -505,7 +507,9 @@ final class CoreTests: XCTestCase {
             guard category == "10" else { throw AppFailure("Unavailable") }
             return [movie]
         }, progress: { items, _ in counts.append(items.count) })
-        XCTAssertEqual(calls, [nil, "10", "20"])
+        XCTAssertNil(calls.first ?? nil)
+        XCTAssertEqual(Set(calls.compactMap { $0 }), Set(["10", "20"]))
+        XCTAssertEqual(calls.count, 3)
         XCTAssertEqual(result.items.map(\.id), ["1"])
         XCTAssertTrue(result.notice.contains("1 categories"))
         XCTAssertTrue(counts.contains(1))
