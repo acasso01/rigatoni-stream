@@ -212,6 +212,7 @@ struct SettingsView: View {
                     if model.provider.usesHTTP { Label("This provider uses unencrypted HTTP.", systemImage: "lock.open").font(.footnote) }
                 }
                 Section("Live TV Guide") { EPGRefreshControl() }
+                Section("Library synchronization") { LibrarySyncSettings() }
                 Section("Theme") {
                     Picker("Theme", selection: $appearance) {
                         ForEach(AppAppearance.allCases) { Text($0.title).tag($0.rawValue) }

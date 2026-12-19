@@ -240,21 +240,11 @@ struct TVGuideView: View {
                 previewPlayer.stop()
                 return
             }
-            // Debounce so fast scrolling doesn't thrash streams.
-            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard !Task.isCancelled else { return }
-            do {
-                let url = try model.provider(for: item).streamURL(item: item)
-                try Task.checkCancellation()
-                guard guideVisible, playing == nil, previewItem?.scopedID == item.scopedID else { return }
-                previewPlayer.play(url: url)
-                // Best-effort "now playing" label; must not block video.
-                let progs = await EPGCache.shared.programs(streamID: item.id, provider: model.provider(for: item), scope: model.epgScope(for: item), categoryID: item.categoryID)
-                if !Task.isCancelled {
-                    previewNowTitle = EPGParser.nowNext(progs).now?.title ?? ""
-                }
-            } catch {
-                if !Task.isCancelled { previewPlayer.failed = true }
+            // Channel focus loads metadata only. Selecting a channel starts playback.
+            previewPlayer.stop()
+            let progs = await EPGCache.shared.programs(streamID: item.id, provider: model.provider(for: item), scope: model.epgScope(for: item), categoryID: item.categoryID)
+            if !Task.isCancelled {
+                previewNowTitle = EPGParser.nowNext(progs).now?.title ?? ""
             }
         }
         .onChange(of: selectedCategory) { _, _ in
@@ -310,10 +300,8 @@ struct TVGuideView: View {
                     ForEach(ids, id: \.self) { id in
                         let name = id == "all" ? "All" : (visibleCategories.first { $0.id == id }?.name ?? "Category")
                         if id == "all" {
-                            TVEntryControl(section: .guide) {
-                                TVEntryControl(section: .live) {
-                                    categoryRow(id: id, name: name)
-                                }
+                            TVEntryControl(section: .live) {
+                                categoryRow(id: id, name: name)
                             }
                         } else {
                             categoryRow(id: id, name: name)
@@ -513,7 +501,16 @@ extension TVGuideView {
                 .fill(TVTheme.card)
                 .frame(width: 520, height: 292.5)
             if let item = previewItem {
-                if previewPlayer.failed {
+                if !previewPlayer.playing {
+                    VStack(spacing: 12) {
+                        Image(systemName: "play.rectangle").font(.system(size: 44))
+                        Text(model.preferences.itemTitle(item)).font(.system(size: 22, weight: .semibold))
+                        Text(previewNowTitle.isEmpty ? "Select to watch live" : previewNowTitle)
+                            .foregroundStyle(TVTheme.muted).lineLimit(2)
+                    }
+                    .foregroundStyle(TVTheme.text)
+                    .frame(width: 520, height: 292.5)
+                } else if previewPlayer.failed {
                     VStack(spacing: 12) {
                         Image(systemName: "tv.slash")
                             .font(.system(size: 44))

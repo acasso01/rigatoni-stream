@@ -110,7 +110,7 @@ struct AppleVideoSurface: UIViewControllerRepresentable {
         // is reachable with the Siri Remote. iOS keeps the native controls.
         controller.showsPlaybackControls = false
         #else
-        controller.showsPlaybackControls = true
+        controller.showsPlaybackControls = false
         #endif
         #if os(iOS)
         controller.allowsPictureInPicturePlayback = true
@@ -134,6 +134,12 @@ struct DirectPlayerView: View {
     @State private var fallback = false
     @State private var selected: CatalogItem?
     @State private var fallbackSeconds = 0.0
+    @State private var controlsVisible = true
+    @State private var settingsOpen = false
+    @State private var hideTask: Task<Void, Never>?
+    @State private var position = 0.0
+    @State private var duration = 0.0
+    @State private var seeking = false
 #if os(tvOS)
     @FocusState private var playbackControlFocus: String?
 #endif
@@ -144,64 +150,78 @@ struct DirectPlayerView: View {
             if useApple {
                 ZStack {
                     Color.black.ignoresSafeArea()
-#if os(tvOS)
-                    Button { toggleApplePlayback() } label: {
-                        AppleVideoSurface(player: apple.player).ignoresSafeArea()
-                    }
-                    .buttonStyle(.plain)
-                    // A real focusable surface gives Up on the Siri Remote a
-                    // deterministic path to the VLC action above the video.
-                    .focused($playbackControlFocus, equals: "surface")
-                    .accessibilityLabel("Video playback")
-                    .onMoveCommand { direction in
-                        if direction == .up { playbackControlFocus = "vlc" }
-                    }
-#else
                     AppleVideoSurface(player: apple.player).ignoresSafeArea()
-#endif
-                    VStack {
-                        HStack {
-                            Button("Back") { apple.stop(); dismiss() }
-                            Text(current.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                            Button { toggleApplePlayback() } label: {
-                                Label("Play/Pause", systemImage: "playpause.fill")
+                        .allowsHitTesting(false)
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { showControls() }
+                        #if os(tvOS)
+                        .focusable()
+                        .onMoveCommand { _ in showControls() }
+                        #endif
+                    if controlsVisible {
+                        VStack {
+                            HStack {
+                                Button { apple.stop(); dismiss() } label: { Image(systemName: "chevron.left") }
+                                Text(current.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                Button { showControls(); settingsOpen = true } label: { Image(systemName: "slider.horizontal.3") }
+                                    .accessibilityLabel("Playback settings")
                             }
-#if os(tvOS)
-                                .focused($playbackControlFocus, equals: "toggle")
-#endif
-                            if current.kind == .live {
-                                Button("Previous") { change(-1) }.disabled(adjacent(-1) == nil)
-                                Button("Next") { change(1) }.disabled(adjacent(1) == nil)
-                            }
-                            Button { switchToVLC() } label: { Label("Use VLC", systemImage: "play.rectangle.on.rectangle") }
-#if os(tvOS)
-                                .buttonStyle(.borderedProminent)
-                                .focused($playbackControlFocus, equals: "vlc")
-#endif
-                        }
-                        .font(.callout).padding().background(.black.opacity(0.78))
-#if os(tvOS)
-                        .focusSection()
-#endif
-                        Spacer()
-                        if !apple.notice.isEmpty { Text(apple.notice).padding().background(.black.opacity(0.8)) }
-                    }.foregroundStyle(.white)
-#if os(tvOS)
-                    .defaultFocus($playbackControlFocus, "surface")
-                    .task {
-                        // Wait for the video surface to join the focus tree so
-                        // the first Up press has a reliable route to Use VLC.
-                        await Task.yield()
-                        playbackControlFocus = "surface"
+                            .padding(24).background(LinearGradient(colors: [.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom))
+                            Spacer()
+                            HStack(spacing: 40) {
+                                if current.kind == .live {
+                                    Button { change(-1); showControls() } label: { Image(systemName: "backward.end.fill") }.disabled(adjacent(-1) == nil)
+                                } else {
+                                    Button { skipApple(-10) } label: { Image(systemName: "gobackward.10") }
+                                }
+                                Button { toggleApplePlayback(); showControls() } label: {
+                                    Image(systemName: apple.player.timeControlStatus == .playing ? "pause.fill" : "play.fill").font(.system(size: 44))
+                                }.accessibilityLabel("Play or pause")
+                                if current.kind == .live {
+                                    Button { change(1); showControls() } label: { Image(systemName: "forward.end.fill") }.disabled(adjacent(1) == nil)
+                                } else {
+                                    Button { skipApple(10) } label: { Image(systemName: "goforward.10") }
+                                }
+                            }.font(.system(size: 30)).buttonStyle(.plain)
+                            Spacer()
+                            VStack(alignment: .leading) {
+                                if current.kind == .live {
+                                    PlaybackProgramView(item: current, provider: model.provider(for: current), scope: model.epgScope(for: current))
+                                } else if duration > 0 {
+                                    #if os(iOS)
+                                    Slider(value: $position, in: 0...1, onEditingChanged: { editing in
+                                        seeking = editing
+                                        if !editing { apple.player.seek(to: CMTime(seconds: position * duration, preferredTimescale: 600)); showControls() }
+                                    })
+                                    #else
+                                    HStack {
+                                        Button { skipApple(-10) } label: { Image(systemName: "gobackward.10") }
+                                        ProgressView(value: position)
+                                        Button { skipApple(10) } label: { Image(systemName: "goforward.10") }
+                                    }
+                                    #endif
+                                    Text("\(time(position * duration)) / \(time(duration))").monospacedDigit()
+                                }
+                                if !apple.notice.isEmpty { Text(apple.notice) }
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+                                .background(LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom))
+                        }.foregroundStyle(.white).buttonStyle(.plain)
                     }
-#endif
                 }
-#if os(tvOS)
-                .onMoveCommand { direction in
-                    if direction == .up { playbackControlFocus = "vlc" }
+                .sheet(isPresented: $settingsOpen, onDismiss: { showControls() }) {
+                    NavigationStack {
+                        List {
+                            Button("Use VLC compatibility player") { settingsOpen = false; switchToVLC() }
+                            if current.kind != .live {
+                                AppleTrackSettings(player: apple.player)
+                            }
+                        }.navigationTitle("Playback settings").toolbar { Button("Done") { settingsOpen = false } }
+                    }
                 }
-                .onPlayPauseCommand { toggleApplePlayback() }
-#endif
+                #if os(tvOS)
+                .onPlayPauseCommand { toggleApplePlayback(); showControls() }
+                #endif
+                .onDisappear { hideTask?.cancel(); apple.stop() }
                 .task(id: current.scopedID) {
                     do {
                         let url = try model.provider(for: current).streamURL(item: current)
@@ -213,6 +233,17 @@ struct DirectPlayerView: View {
                         TVLastWatched.record(kind: progressID != nil ? "series" : current.kind == .live ? "live" : "movie", item: current, progressID: progressID, model: model)
                         #endif
                     } catch { apple.notice = "This stream URL could not be opened." }
+                }
+                .task {
+                    while !Task.isCancelled {
+                        let total = apple.player.currentItem?.duration.seconds ?? 0
+                        if total.isFinite, total > 0 { duration = total }
+                        let now = apple.player.currentTime().seconds
+                        if !seeking, now.isFinite, duration > 0 { position = min(1, max(0, now / duration)) }
+                        if apple.player.timeControlStatus != .playing { controlsVisible = true; hideTask?.cancel() }
+                        else if controlsVisible, hideTask == nil { showControls() }
+                        do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    }
                 }
                 .onChange(of: apple.failed) { _, failed in if failed && preference == "auto" { switchToVLC() } }
                 .onDisappear { apple.stop() }
@@ -226,9 +257,28 @@ struct DirectPlayerView: View {
             }
         }
     }
+    private func showControls() {
+        controlsVisible = true; hideTask?.cancel()
+        guard apple.player.timeControlStatus == .playing, !settingsOpen, !seeking else { return }
+        hideTask = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard apple.player.timeControlStatus == .playing, !settingsOpen, !seeking else { return }
+            withAnimation { controlsVisible = false }
+        }
+    }
+    private func time(_ seconds: Double) -> String {
+        let n = max(0, Int(seconds.isFinite ? seconds : 0)); return String(format: "%d:%02d", n / 60, n % 60)
+    }
+    private func skipApple(_ seconds: Double) {
+        let now = apple.player.currentTime().seconds
+        guard now.isFinite else { return }
+        apple.player.seek(to: CMTime(seconds: max(0, min(duration > 0 ? duration : .greatestFiniteMagnitude, now + seconds)), preferredTimescale: 600))
+        showControls()
+    }
     private func toggleApplePlayback() {
         if apple.player.timeControlStatus == .playing { apple.player.pause() }
         else { apple.player.play() }
+        showControls()
     }
     private func switchToVLC() { fallbackSeconds = max(startSeconds, apple.seconds); apple.stop(); fallback = true }
     private func adjacent(_ offset: Int) -> CatalogItem? {

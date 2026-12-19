@@ -30,6 +30,8 @@ final class NativePlayer: ObservableObject {
     private var url: URL?
     private var cache = 1500
     private var dragging = false
+    private var retryCount = 0
+    private var retryAt: Date?
     /// Multi-view panes: no PiP bridge, no remote commands, no Now Playing.
     var plainPlayback = false
     func attach(_ view: UIView, url: URL, cache: Int) {
@@ -94,17 +96,30 @@ final class NativePlayer: ObservableObject {
             updateNowPlaying()
         }
         switch engine.state {
-        case .playing: state = "Playing"
+        case .playing: state = "Playing"; retryAt = nil
         case .paused: state = "Paused"
 
         case .error:
+            if retryCount < 2 {
+                if retryAt == nil { retryAt = Date().addingTimeInterval(Double(retryCount + 1) * 2) }
+                state = "Reconnecting…"
+                if let retryAt, Date() >= retryAt {
+                    retryCount += 1; self.retryAt = nil; start()
+                }
+                return
+            }
             let host = self.url.map(ProviderHTTP.endpoint) ?? "the provider"
             state = "The stream could not play from \(host). Ant Streams opened that host directly; no gateway was used."
         case .stopped: state = "Playback stopped"
         default: state = Date().timeIntervalSince(openedAt) > 30 ? "Still waiting for video. Retry or try another title." : "Connecting…"
         }
     }
+    func retry() { retryCount = 0; retryAt = nil; start() }
     func toggle() { if engine.isPlaying { engine.pause() } else { engine.play() } }
+    func skip(seconds: Double) {
+        guard !isLive, engine.isSeekable, let length = engine.media?.length.value?.doubleValue, length > 0 else { return }
+        engine.position = (Double(engine.position) + seconds * 1000 / length).clamped(to: 0...1)
+    }
     func seekEditing(_ value: Bool) {
         dragging = value
         if !value && engine.isSeekable { engine.position = position }
@@ -262,6 +277,7 @@ struct PlayerView: View {
     @State private var displayMode = VideoDisplayMode.fit
     @State private var hideTask: Task<Void, Never>?
     @State private var seeking = false
+    @State private var settingsOpen = false
     @AppStorage("rigatoni-live-buffer-ms") private var liveBuffer = 1500
     @AppStorage("rigatoni-movie-buffer-ms") private var movieBuffer = 4000
     var body: some View {
@@ -278,9 +294,18 @@ struct PlayerView: View {
                         Button { changeChannel(-1) } label: { Image(systemName: "backward.end.fill") }
                             .disabled(adjacentChannel(-1) == nil).accessibilityLabel("Previous channel")
                     }
+                    if currentItem.kind != .live {
+                        Button { player.skip(seconds: -10); showControls() } label: { Image(systemName: "gobackward.10") }
+                            .disabled(!player.seekable).accessibilityLabel("Rewind 10 seconds")
+                    }
                     Button { player.toggle(); showControls() } label: {
                         Image(systemName: player.playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 46, weight: .semibold))
                     }.accessibilityLabel(player.playing ? "Pause" : "Play")
+                    if currentItem.kind != .live {
+                        Button { player.skip(seconds: 10); showControls() } label: { Image(systemName: "goforward.10") }
+                            .disabled(!player.seekable).accessibilityLabel("Forward 10 seconds")
+                    }
                     if currentItem.kind == .live {
                         Button { changeChannel(1) } label: { Image(systemName: "forward.end.fill") }
                             .disabled(adjacentChannel(1) == nil).accessibilityLabel("Next channel")
@@ -309,9 +334,15 @@ struct PlayerView: View {
                             Text(player.elapsed).monospacedDigit()
                             Spacer()
                             if !player.resolution.isEmpty { Text(player.resolution).font(.caption).foregroundStyle(.white.opacity(0.8)) }
-                            Button("Retry") { player.start(); showControls() }
+                        Button { settingsOpen = true; hideTask?.cancel() } label: {
+                            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Playback settings")
                         }
-                        if currentItem.kind == .movies && player.seekable {
+                        if currentItem.kind == .live {
+                            PlaybackProgramView(item: currentItem, provider: owner, scope: model.epgScope(for: currentItem))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if currentItem.kind != .live && player.seekable {
                             Slider(value: $player.position, in: 0...1, onEditingChanged: { editing in
                                 seeking = editing; player.seekEditing(editing)
                                 if editing { hideTask?.cancel() } else { showControls() }
@@ -323,6 +354,10 @@ struct PlayerView: View {
                     }.padding(.horizontal).padding(.bottom, 8).background(LinearGradient(colors: [.clear, .black.opacity(0.5)], startPoint: .top, endPoint: .bottom))
                 }.foregroundStyle(.white).buttonStyle(TransparentPlaybackButton()).transition(.opacity)
             }
+        }
+        .sheet(isPresented: $settingsOpen, onDismiss: { showControls() }) {
+            PlaybackSettingsView(engine: player.engine, retry: { player.retry(); settingsOpen = false })
+                .presentationDetents([.medium, .large])
         }
         .statusBarHidden(!controlsVisible)
         .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
@@ -365,10 +400,10 @@ struct PlayerView: View {
     }
     private func showControls() {
         controlsVisible = true; hideTask?.cancel()
-        guard player.playing, !seeking else { return }
+        guard player.playing, !seeking, !settingsOpen else { return }
         hideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, player.playing, !seeking else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, player.playing, !seeking, !settingsOpen else { return }
             withAnimation(.easeOut(duration: 0.2)) { controlsVisible = false }
         }
     }

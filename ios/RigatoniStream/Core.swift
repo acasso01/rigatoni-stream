@@ -463,6 +463,7 @@ final class AccountAPI {
 }
 
 @MainActor final class AppModel: ObservableObject {
+    @Published var librarySyncStatus = ""
     enum ProviderSource: String { case profiles, local, account }
     static let providerSourceKey = "ant-active-provider-source"
     private var providerSource: ProviderSource? {
@@ -905,6 +906,36 @@ final class AccountAPI {
     func refreshProvider() {
         resetCatalog(); if providerReady { preload() }
     }
+    func refreshLibrary() {
+        let scope = catalogCacheScope
+        resetCatalog()
+        warmup = Task { @MainActor in
+            await PersistentCatalogIndex.shared.clear(scope: scope)
+            guard !Task.isCancelled, providerReady else { return }
+            await synchronizeLibrary()
+        }
+    }
+    private func synchronizeLibrary() async {
+        guard libraryMode == .separate, providerReady else { return }
+        let scope = catalogCacheScope
+        var successful = true
+        defer { librarySyncStatus = "" }
+        for kind in LibraryKind.allCases {
+            guard !Task.isCancelled else { return }
+            librarySyncStatus = "Synchronizing \(kind.title)…"
+            do {
+                let result = try await catalog.loadAll(kind: kind, model: self)
+                if !result.notice.isEmpty { successful = false }
+            } catch { successful = false }
+        }
+        guard !Task.isCancelled else { return }
+        librarySyncStatus = "Synchronizing TV shows…"
+        let series = SeriesStore(model: self)
+        _ = await series.loadAllSeries()
+        guard !Task.isCancelled, scope == catalogCacheScope else { return }
+        if !series.searchNotice.isEmpty || !series.error.isEmpty { successful = false }
+        if successful { UserDefaults.standard.set(Date(), forKey: "ant-library-sync-" + scope) }
+    }
     private func preload() {
         guard libraryMode == .separate else { return }
         let source = provider; let revision = libraryRevision
@@ -918,6 +949,8 @@ final class AccountAPI {
                 } catch { if !Task.isCancelled, revision == libraryRevision { notice = "Provider saved. Some catalogs could not be loaded; open the section to retry." } }
             }
             if source.kind == .xtream, !Task.isCancelled { _ = try? await DirectCatalog.rows(provider: source, action: "get_series_categories") }
+            guard !Task.isCancelled, revision == libraryRevision else { return }
+            await synchronizeLibrary()
         }
     }
     func resolve(_ item: CatalogItem) async throws -> CatalogItem {

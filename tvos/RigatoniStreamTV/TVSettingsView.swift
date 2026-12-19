@@ -257,6 +257,7 @@ struct TVSettingsView: View {
                     }
 
                     settingsGroup(title: "Live TV Guide") { EPGRefreshControl() }
+                    settingsGroup(title: "Library synchronization") { LibrarySyncSettings() }
                     settingsGroup(title: "Personalize") {
                         LibraryFilterToggles()
                         NavigationLink("Categories, order and names") { LibraryCustomizationView() }

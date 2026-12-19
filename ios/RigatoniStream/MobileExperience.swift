@@ -1,12 +1,11 @@
 import SwiftUI
 
 enum MobileSection: String, CaseIterable, Identifiable {
-    case home, guide, live, movies, shows, saved, search, settings
+    case home, live, movies, shows, saved, search, settings
     var id: String { rawValue }
     var title: String {
         switch self {
         case .home: return "Home"
-        case .guide: return "Guide"
         case .live: return "Live TV"
         case .movies: return "Movies"
         case .shows: return "TV Shows"
@@ -18,7 +17,6 @@ enum MobileSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .home: return "house"
-        case .guide: return "square.grid.2x2"
         case .live: return "tv"
         case .movies: return "film"
         case .shows: return "play.tv"
@@ -40,7 +38,6 @@ struct MobileRootView: View {
             Group {
                 switch section {
                 case .home: MobileHomeView(select: { section = $0 })
-                case .guide: MobileGuideView()
                 case .live: demoMode ? AnyView(MobileDemoLibraryView(kind: .live)) : AnyView(LibraryView(kind: .live))
                 case .movies: demoMode ? AnyView(MobileDemoLibraryView(kind: .movies)) : AnyView(MoviesHomeView())
                 case .shows: ShowsView()
@@ -64,7 +61,7 @@ struct MobileRootView: View {
                     }.accessibilityAddTraits(section == entry ? .isSelected : [])
                 }
                 Button { more = true } label: {
-                    navLabel("More", symbol: "ellipsis.circle", selected: [.guide, .saved, .search, .settings].contains(section))
+                    navLabel("More", symbol: "ellipsis.circle", selected: [.saved, .search, .settings].contains(section))
                 }
             }
             .buttonStyle(.plain)
@@ -224,7 +221,7 @@ struct MobileHomeView: View {
                     StreamHeading(title: "Welcome home", subtitle: "Trending, recently added, and the channels you pinned.").padding(.top, 12)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
-                            ForEach([MobileSection.guide, .shows, .saved]) { entry in
+                            ForEach([MobileSection.live, .shows, .saved]) { entry in
                                 Button { select(entry) } label: { Label(entry.title, systemImage: entry.symbol).padding(12) }
                                     .buttonStyle(.bordered)
                             }

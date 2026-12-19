@@ -12,14 +12,13 @@ import UIKit
 // naturally, and each content view sets its own initial focus when its
 // controls are ready. Menu anywhere in content returns focus to the rail.
 enum TVSection: String, CaseIterable, Identifiable {
-    case home, guide, live, multi, movies, shows, saved, search, settings
+    case home, live, multi, movies, shows, saved, search, settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .home: return "Home"
-        case .guide: return "Guide"
         case .live: return "Live TV"
         case .multi: return "Multi View"
         case .movies: return "Movies"
@@ -33,7 +32,6 @@ enum TVSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .home: return "house"
-        case .guide: return "square.grid.2x2"
         case .live: return "tv"
         case .multi: return "square.split.2x2"
         case .movies: return "film"
@@ -198,7 +196,6 @@ struct TVRootView: View {
     private var content: some View {
         switch selection {
         case .home: TVHomeView()
-        case .guide: TVGuideView()
         case .live: TVLiveView()
         case .multi: TVMultiView()
         case .movies: TVMoviesView()

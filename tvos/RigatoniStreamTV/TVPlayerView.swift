@@ -47,6 +47,8 @@ final class TVNativePlayer: ObservableObject {
     private var url: URL?
     private var cache = 1500
     private var failureLogged = false
+    private var retryCount = 0
+    private var retryAt: Date?
 
     func attach(_ view: UIView) { engine.drawable = view }
 
@@ -110,9 +112,17 @@ final class TVNativePlayer: ObservableObject {
             return
         }
         switch engine.state {
-        case .playing: state = "Playing"
+        case .playing: state = "Playing"; retryAt = nil
         case .paused: state = "Paused"
         case .error:
+            if retryCount < 2 {
+                if retryAt == nil { retryAt = Date().addingTimeInterval(Double(retryCount + 1) * 2) }
+                state = "Reconnecting…"
+                if let retryAt, Date() >= retryAt {
+                    retryCount += 1; self.retryAt = nil; start()
+                }
+                return
+            }
             if !failureLogged { TVPlaybackDiagnostics.failed(isLive: isLive); failureLogged = true }
             let host = self.url.map(ProviderHTTP.endpoint) ?? "the provider"
             state = "The stream could not play from \(host). Ant Streams opened that host directly; no gateway was used."
@@ -122,6 +132,7 @@ final class TVNativePlayer: ObservableObject {
         }
     }
 
+    func retry() { retryCount = 0; retryAt = nil; start() }
     func toggle() {
         if shuttleSpeed > 0 {
             resumeNormalPlayback()
@@ -275,8 +286,9 @@ struct TVPlayerView: View {
     @StateObject private var player = TVNativePlayer()
     @State private var currentID: String
     @State private var controlsVisible = true
+    @State private var settingsOpen = false
     @State private var hideTask: Task<Void, Never>?
-    private enum Control: Hashable { case surface, back, retry, play, previous, next }
+    private enum Control: Hashable { case surface, back, settings, play, previous, next }
     @FocusState private var focusedControl: Control?
     @AppStorage("rigatoni-live-buffer-ms") private var liveBuffer = 1500
     @AppStorage("rigatoni-movie-buffer-ms") private var movieBuffer = 4000
@@ -350,8 +362,11 @@ struct TVPlayerView: View {
                             .font(.headline)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Retry") { player.start(); showControls() }
-                            .focused($focusedControl, equals: .retry)
+                        Button { settingsOpen = true; hideTask?.cancel() } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        .focused($focusedControl, equals: .settings)
+                        .accessibilityLabel("Playback settings")
                     }
                     .focusSection()
                     .padding(40)
@@ -369,11 +384,19 @@ struct TVPlayerView: View {
                             .disabled(adjacentChannel(-1) == nil)
                             .accessibilityLabel("Previous channel")
                         }
+                        if currentItem.kind != .live {
+                            Button { player.skip(seconds: -10); showControls() } label: { Image(systemName: "gobackward.10") }
+                                .disabled(!player.seekable).accessibilityLabel("Rewind 10 seconds")
+                        }
                         Button { player.toggle(); showControls() } label: {
                             Image(systemName: player.playing ? "pause.fill" : "play.fill")
                         }
                         .focused($focusedControl, equals: .play)
                         .accessibilityLabel(player.playing ? "Pause" : "Play")
+                        if currentItem.kind != .live {
+                            Button { player.skip(seconds: 10); showControls() } label: { Image(systemName: "goforward.10") }
+                                .disabled(!player.seekable).accessibilityLabel("Forward 10 seconds")
+                        }
                         if currentItem.kind == .live {
                             Button { changeChannel(1) } label: {
                                 Image(systemName: "forward.end.fill")
@@ -395,6 +418,10 @@ struct TVPlayerView: View {
                             if !player.resolution.isEmpty {
                                 Text(player.resolution).font(.caption).foregroundStyle(.white.opacity(0.8))
                             }
+                        }
+                        if currentItem.kind == .live {
+                            PlaybackProgramView(item: currentItem, provider: owner, scope: model.epgScope(for: currentItem))
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
                         if currentItem.kind != .live, player.seekable, player.duration > 0 {
@@ -419,6 +446,9 @@ struct TVPlayerView: View {
                 .foregroundStyle(.white)
                 .transition(.opacity)
             }
+        }
+        .sheet(isPresented: $settingsOpen, onDismiss: { showControls() }) {
+            PlaybackSettingsView(engine: player.engine, retry: { player.retry(); settingsOpen = false })
         }
         .task(id: controlsVisible) {
             // Wait until the newly inserted focus target is in the hierarchy.
@@ -490,10 +520,10 @@ struct TVPlayerView: View {
     private func scheduleHide() {
         hideTask?.cancel()
         // Keep controls available while paused, connecting, or shuttling.
-        guard controlsVisible, player.playing, player.shuttleSpeed == 0 else { return }
+        guard controlsVisible, player.playing, player.shuttleSpeed == 0, !settingsOpen else { return }
         hideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, player.playing, player.shuttleSpeed == 0 else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, player.playing, player.shuttleSpeed == 0, !settingsOpen else { return }
             withAnimation(.easeOut(duration: 0.2)) { controlsVisible = false }
         }
     }

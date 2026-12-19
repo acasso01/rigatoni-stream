@@ -32,6 +32,10 @@ targets:
       - path: ../ios/RigatoniStream/Saved.swift
       - path: ../ios/RigatoniStream/LocalProviders.swift
       - path: ../ios/RigatoniStream/CatalogPresentation.swift
+      - path: ../ios/RigatoniStream/PlaybackSettings.swift
+      - path: ../ios/RigatoniStream/AppleTrackSettings.swift
+      - path: ../ios/RigatoniStream/PlaybackProgramView.swift
+      - path: ../ios/RigatoniStream/LibrarySyncSettings.swift
     info:
       path: Generated/Info.plist
       properties:
@@ -55,7 +59,7 @@ targets:
         INFOPLIST_KEY_NSHumanReadableCopyright: 'Ant Streams; VLCKit licensed under LGPL 2.1'
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         MARKETING_VERSION: '1.0'
-        CURRENT_PROJECT_VERSION: '21'
+        CURRENT_PROJECT_VERSION: '22'
   RigatoniStreamTVTests:
     type: bundle.unit-test
     platform: tvOS

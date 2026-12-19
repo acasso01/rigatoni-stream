@@ -12,7 +12,22 @@ actor PersistentCatalogIndex {
 
     private var db: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private let cacheLifetime: TimeInterval = 4 * 60 * 60
+    private var cacheLifetime: TimeInterval {
+        let hours = UserDefaults.standard.integer(forKey: "ant-library-refresh-hours")
+        return TimeInterval(hours > 0 ? hours : 4) * 3600
+    }
+
+    func clear(scope: String) {
+        guard run("BEGIN IMMEDIATE") else { return }
+        var success = true
+        for table in ["catalog_categories", "catalog_category_state", "catalog_items", "catalog_fts", "catalog_snapshots", "series_items", "series_fts", "series_category_state", "series_snapshots"] {
+            guard let query = statement("DELETE FROM \(table) WHERE scope=?") else { success = false; break }
+            text(scope, at: 1, in: query)
+            if sqlite3_step(query) != SQLITE_DONE { success = false }
+            sqlite3_finalize(query)
+        }
+        _ = run(success ? "COMMIT" : "ROLLBACK")
+    }
 
     init(databaseURL: URL? = nil) {
         let url: URL

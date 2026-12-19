@@ -1,0 +1,20 @@
+#watch{display:block;overflow:hidden;background:#000}
+#watch.hide{display:none}
+#watch video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#watchbar,#playtransport,#playbottom,#playmenu{position:absolute;z-index:1;color:white;transition:opacity .2s}
+#watchbar{top:0;left:0;right:0;padding:20px;display:flex;align-items:center;gap:12px;background:linear-gradient(#000a,transparent)}
+#watchbar strong{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#playtransport{top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:26px}
+#playbottom{bottom:0;left:0;right:0;padding:32px 20px 18px;background:linear-gradient(transparent,#000c)}
+#playbottom small{display:block;padding:0;color:white}
+#seekbar{width:100%;accent-color:#ff914d}
+#playmenu{right:20px;top:65px;background:#202027;padding:16px;border-radius:12px;max-height:70%;overflow:auto}
+#watch button{background:transparent;color:white;border:0;padding:10px;cursor:pointer;margin:0;font-size:22px}
+#watch button:focus-visible{outline:2px solid #ff914d;outline-offset:2px}
+#playpause{font-size:46px!important}
+#watch .hide{display:none!important}
+#watch.controls-hidden:not(:focus-within) #watchbar,#watch.controls-hidden:not(:focus-within) #playtransport,#watch.controls-hidden:not(:focus-within) #playbottom{opacity:0;pointer-events:none}
+#watch.controls-hidden:not(:focus-within){cursor:none}
+#watch[data-live="true"] #rewind,#watch[data-live="true"] #forward,#watch[data-live="true"] #seekbar{display:none}
+#watch:not([data-live="true"]) #previouschannel,#watch:not([data-live="true"]) #nextchannel{display:none}
+#watch:fullscreen,#watch.fullscreen-fallback{position:fixed;inset:0;width:100vw;height:100dvh;z-index:9999}
