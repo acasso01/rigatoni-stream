@@ -24,6 +24,7 @@ targets:
       - path: ../ios/RigatoniStream/DirectProviders.swift
       - path: ../ios/RigatoniStream/ProviderManagement.swift
       - path: ../ios/RigatoniStream/DirectPlayback.swift
+      - path: ../ios/RigatoniStream/DemoAccountView.swift
       - path: ../ios/RigatoniStream/DeleteAccountView.swift
       - path: ../ios/RigatoniStream/Core.swift
       - path: ../ios/RigatoniStream/Library.swift
@@ -60,7 +61,7 @@ targets:
         INFOPLIST_KEY_NSHumanReadableCopyright: 'Ant Streams; VLCKit licensed under LGPL 2.1'
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         MARKETING_VERSION: '1.0'
-        CURRENT_PROJECT_VERSION: '27'
+        CURRENT_PROJECT_VERSION: '28'
   RigatoniStreamTVTests:
     type: bundle.unit-test
     platform: tvOS

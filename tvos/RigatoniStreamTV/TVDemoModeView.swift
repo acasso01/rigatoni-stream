@@ -6,6 +6,8 @@ import SwiftUI
 /// called out as a simulation throughout the UI.
 struct TVDemoModeView: View {
     var onExit: () -> Void
+    @StateObject private var demoAccount = DemoAccount()
+    @State private var showDemoAccount = false
 
     @EnvironmentObject private var model: AppModel
     @State private var query = ""
@@ -131,6 +133,11 @@ struct TVDemoModeView: View {
                     }
                     .padding(.top, 8)
 
+                    Button(demoAccount.signedIn ? "Demo account settings" : "Sign in to demo") {
+                        if demoAccount.signedIn { showDemoAccount = true }
+                        else { demoAccount.signedIn = true }
+                    }
+                        .buttonStyle(.bordered)
                     Button("Exit Demo") { onExit() }
                         .buttonStyle(.bordered)
                 }
@@ -138,6 +145,7 @@ struct TVDemoModeView: View {
                 .padding(.vertical, 42)
             }
             .background { StreamBackdrop() }
+            .sheet(isPresented: $showDemoAccount) { DemoAccountView(account: demoAccount) }
             .fullScreenCover(item: $playing) { item in
                 TVPlayerView(item: item, provider: Provider(), channels: [demoChannel], lastWatchedKind: "demo")
             }

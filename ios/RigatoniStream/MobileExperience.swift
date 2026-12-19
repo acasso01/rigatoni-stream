@@ -28,6 +28,8 @@ enum MobileSection: String, CaseIterable, Identifiable {
 }
 
 struct MobileRootView: View {
+    @StateObject private var demoAccount = DemoAccount()
+    @State private var showDemoAccount = false
     @EnvironmentObject private var model: AppModel
     @AppStorage("ant-demo-mode") private var demoMode = false
     @State private var section: MobileSection = .home
@@ -110,11 +112,16 @@ struct MobileRootView: View {
             default: break
             }
         }
+        .sheet(isPresented: $showDemoAccount) { DemoAccountView(account: demoAccount) }
         .overlay(alignment: .top) {
             if demoMode {
                 HStack {
                     Label("Demo Mode", systemImage: "play.rectangle")
                     Spacer()
+                    Button(demoAccount.signedIn ? "Demo account settings" : "Sign in to demo") {
+                        if demoAccount.signedIn { showDemoAccount = true }
+                        else { demoAccount.signedIn = true }
+                    }
                     Button("Exit Demo") { demoMode = false }
                 }
                 .font(.caption.weight(.semibold))
