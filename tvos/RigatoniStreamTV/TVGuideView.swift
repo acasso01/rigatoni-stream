@@ -47,10 +47,22 @@ struct TVGuideView: View {
 
     // Build once for catalog/preference changes, rather than running region
     // matching for every channel on every focus, preview and EPG update.
-    private func refreshVisibleContent(_ store: TVLibraryStore) {
+    @MainActor private func refreshVisibleContent(_ store: TVLibraryStore) async {
         visibleCategories = orderedCats(model.preferences.browseCategories(store.categories, section: .live))
-        visibleChannels = TVGuideIndex.channels(store.items, categories: store.categories,
-                                               preferences: model.preferences, pinned: pinned)
+        let items = store.items
+        let categories = store.categories
+        let preferences = model.preferences
+        let pins = pinned
+        let worker = Task.detached(priority: .userInitiated) {
+            TVGuideIndex.channels(items, categories: categories, preferences: preferences, pinned: pins)
+        }
+        let channels = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        visibleChannels = channels
     }
 
     // Current half-hour window, e.g. "Now – 11:00p" with "11:30p" next.
@@ -187,10 +199,10 @@ struct TVGuideView: View {
             .foregroundStyle(TVTheme.text)
         }
         }
-        .onChange(of: store.contentRevision, initial: true) { _, _ in refreshVisibleContent(store) }
-        .onChange(of: model.libraryRevision) { _, _ in refreshVisibleContent(store) }
-        .onChange(of: pinned) { _, _ in refreshVisibleContent(store) }
-        .onChange(of: pinnedCatIDs) { _, _ in refreshVisibleContent(store) }
+        .task(id: GuideRefreshKey(content: store.contentRevision, preferences: model.libraryRevision,
+                                  pinned: pinned, categories: pinnedCatIDs)) {
+            await refreshVisibleContent(store)
+        }
         .onExitCommand {
             previewClearTask?.cancel()
             previewItem = nil
@@ -634,12 +646,21 @@ private struct TVPreviewSurface: UIViewRepresentable {
 
 // Region/category decisions are evaluated once per category, not once per
 // channel per redraw. Unknown and untagged category IDs retain existing rules.
+private struct GuideRefreshKey: Equatable {
+    var content: Int
+    var preferences: Int
+    var pinned: Set<String>
+    var categories: [String]
+}
+
 enum TVGuideIndex {
     static func channels(_ items: [CatalogItem], categories: [CatalogCategory],
                          preferences: LibraryPreferences, pinned: Set<String>) -> [CatalogItem] {
         var first: [CatalogItem] = []
         var rest: [CatalogItem] = []
-        for item in items where preferences.accepts(item, categories: categories) {
+        for item in items {
+            if Task.isCancelled { return [] }
+            guard preferences.accepts(item, categories: categories) else { continue }
             if pinned.contains(item.scopedID) { first.append(item) } else { rest.append(item) }
         }
         return first + rest
