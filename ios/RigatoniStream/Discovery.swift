@@ -49,6 +49,16 @@ final class SessionCatalog: ObservableObject {
         if let combined = combinedCategoryLists[kind], !combined.isEmpty { return combined }
         return categoryLists[kind] ?? []
     }
+    /// Stop work owned by a section being left. Completed caches remain usable.
+    func cancelSection(_ kind: LibraryKind) {
+        let prefix = kind.rawValue + ":"
+        for key in Array(jobs.keys) where key.hasPrefix(prefix) {
+            jobs.removeValue(forKey: key)?.cancel()
+        }
+        fullJobs.removeValue(forKey: kind)?.cancel()
+        combinedFullJobs.removeValue(forKey: kind)?.cancel()
+        progress[kind] = nil
+    }
     func reset() {
         generation += 1
         PosterMemory.shared.removeAllObjects()
@@ -207,6 +217,8 @@ final class SessionCatalog: ObservableObject {
         jobs[key] = task
         do {
             let result = try await task.value
+            try Task.checkCancellation()
+            guard !task.isCancelled else { throw CancellationError() }
             guard epoch == generation else { throw CancellationError() }
             jobs[key] = nil
             // Cache six categories; full results have their own bounded slot per media type.
@@ -218,7 +230,7 @@ final class SessionCatalog: ObservableObject {
                 }
             }
             return result
-        } catch { if epoch == generation { jobs[key] = nil }; throw error }
+        } catch { if epoch == generation, !task.isCancelled { jobs[key] = nil }; throw error }
     }
     /// Items in combined mode. A namespaced category ("<uuid>:<catID>")
     /// loads from its owning provider only; nil loads every provider's full
@@ -330,13 +342,15 @@ final class SessionCatalog: ObservableObject {
             return try await CatalogLoader.load(categoryIDs: enabled.map(\.id), preferFullCatalog: enabled.count == categories.count, fetch: { category in
                 try await self.items(kind: kind, category: category, model: model)
             }, progress: { partial, message in
-                guard epoch == self.generation else { return }
+                guard !Task.isCancelled, epoch == self.generation else { return }
                 self.searchable[kind] = partial; self.progress[kind] = message; self.revision += 1
             })
         }
         fullJobs[kind] = task
         do {
             let result = try await task.value
+            try Task.checkCancellation()
+            guard !task.isCancelled else { throw CancellationError() }
             guard epoch == generation else { throw CancellationError() }
             fullJobs[kind] = nil; searchable[kind] = result.items; progress[kind] = nil; revision += 1
             // Partial failures remain retryable; do not mislabel them as complete.
@@ -349,7 +363,7 @@ final class SessionCatalog: ObservableObject {
                 }
             }
             return result
-        } catch { if epoch == generation { fullJobs[kind] = nil; progress[kind] = nil }; throw error }
+        } catch { if epoch == generation, !task.isCancelled { fullJobs[kind] = nil; progress[kind] = nil }; throw error }
     }
     /// Whole-catalog load across every saved provider for search: one bounded
     /// request per provider, partial results published as each arrives, and a
@@ -805,8 +819,8 @@ struct LibraryPreferences: Codable {
 enum AppAppearance: String, CaseIterable, Identifiable {
     case dark, light, ghost, nebula
     var id: String { rawValue }
-    var title: String { switch self { case .dark: return "Dark"; case .light: return "iOS Light"; case .ghost: return "Ghost"; case .nebula: return "Nebula" } }
-    var scheme: ColorScheme { self == .light ? .light : .dark }
+    var title: String { switch self { case .dark: return "Dark"; case .light: return "Ember Night"; case .ghost: return "Ghost"; case .nebula: return "Midnight Emerald" } }
+    var scheme: ColorScheme { .dark }
     var accent: Color { StreamTheme.accent(for: self) }
 
     static func migrateStoredSelection(in defaults: UserDefaults = .standard) {

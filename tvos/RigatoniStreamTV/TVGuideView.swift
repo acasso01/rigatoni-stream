@@ -14,7 +14,6 @@ struct TVGuideView: View {
     @State private var store: TVLibraryStore?
     @State private var selectedCategory = "all"
     @State private var pinned: Set<String> = []
-    @State private var page = 0
     @State private var retry = 0
     @State private var nowTick = Date()
     @State private var playing: CatalogItem?
@@ -37,7 +36,6 @@ struct TVGuideView: View {
         PinnedCategories.ordered(categories, pins: pinnedCatIDs)
     }
 
-    private let pageSize = 40
 
     private var selectedName: String {
         if selectedCategory == "all" { return "All Channels" }
@@ -97,10 +95,10 @@ struct TVGuideView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center, spacing: 32) {
+                HStack(alignment: .center, spacing: 20) {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text(selectedName)
-                            .font(.system(size: 46, weight: .bold))
+                    Text(selectedName)
+                            .font(.system(size: 30, weight: .bold))
                             .foregroundStyle(TVTheme.text)
                             .lineLimit(2)
                         Text(previewItem?.name ?? "Live TV")
@@ -131,10 +129,10 @@ struct TVGuideView: View {
                     .disabled(epgReloading)
                 }
                 .padding(.horizontal, 40)
-                .padding(.top, 24)
-                .padding(.bottom, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
 
-                HStack(alignment: .top, spacing: 32) {
+                HStack(alignment: .top, spacing: 20) {
                     categoryList(store)
                     VStack(alignment: .leading, spacing: 0) {
                         HStack {
@@ -161,12 +159,9 @@ struct TVGuideView: View {
                                 .font(.system(size: 24))
                                 .padding(48)
                         } else {
-                            let pageItems = Array(ordered.dropFirst(page * pageSize).prefix(pageSize))
                             ScrollView {
-                                // One bounded page (40 rows): keep all directional
-                                // targets mounted so Down cannot target an absent lazy row.
-                                VStack(spacing: 12) {
-                                    ForEach(pageItems, id: \.scopedID) { channel in
+                                LazyVStack(spacing: 6) {
+                                    ForEach(ordered, id: \.scopedID) { channel in
                                         TVGuideRow(channel: channel,
                                                   refreshToken: epgReload,
                                                   isPinned: pinned.contains(channel.scopedID),
@@ -179,17 +174,6 @@ struct TVGuideView: View {
                                 .padding(.vertical, 12)
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            if ordered.count > pageSize {
-                                HStack(spacing: 24) {
-                                    Button("Previous") { page -= 1 }
-                                        .disabled(page == 0).buttonStyle(.bordered)
-                                    Text("Page \(page + 1) of \((ordered.count + pageSize - 1) / pageSize)")
-                                        .font(.system(size: 22)).foregroundStyle(TVTheme.muted)
-                                    Button("Next") { page += 1 }
-                                        .disabled((page + 1) * pageSize >= ordered.count).buttonStyle(.bordered)
-                                }
-                                .padding(.bottom, 12)
-                            }
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -222,7 +206,6 @@ struct TVGuideView: View {
             if selectedCategory != "all", !ids.contains(selectedCategory) { selectedCategory = "all" }
         }
         .task(id: "\(selectedCategory)-\(model.libraryRevision)-\(retry)") {
-            page = 0
             guard model.providerReady else { return }
             if selectedCategory == "all" { await store.loadAllItems() }
             else { await store.loadItems(categoryID: selectedCategory) }
@@ -242,6 +225,8 @@ struct TVGuideView: View {
             }
             // Channel focus loads metadata only. Selecting a channel starts playback.
             previewPlayer.stop()
+            do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+            guard !Task.isCancelled else { return }
             let progs = await EPGCache.shared.programs(streamID: item.id, provider: model.provider(for: item), scope: model.epgScope(for: item), categoryID: item.categoryID)
             if !Task.isCancelled {
                 previewNowTitle = EPGParser.nowNext(progs).now?.title ?? ""
@@ -311,7 +296,7 @@ struct TVGuideView: View {
                 .padding(.vertical, 4)
             }
         }
-        .frame(width: 400)
+        .frame(width: 360)
         .focusSection()
         .onAppear { catFocus = "cat-\(selectedCategory)" }
         .onChange(of: selectedCategory) { _, new in
@@ -322,6 +307,8 @@ struct TVGuideView: View {
     private func categoryRow(id: String, name: String) -> some View {
         Button { selectedCategory = id } label: {
             HStack {
+                Image(systemName: id == "all" ? "tv" : "folder")
+                    .foregroundStyle(TVTheme.muted)
                 Text((id != "all" && pinnedCatIDs.contains(id) ? "★ " : "") + name)
                     .font(.system(size: 18, weight: .medium))
                     .lineLimit(2)
@@ -339,7 +326,7 @@ struct TVGuideView: View {
             // move again after a physical remote has already advanced a row.
             switch direction {
             case .right:
-                if let first = ordered.dropFirst(page * pageSize).first {
+                if let first = ordered.first {
                     TVColumnFocus.keep($channelFocus, first.scopedID)
                 }
             case .left: railAction.returnToRail()

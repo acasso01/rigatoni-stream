@@ -807,49 +807,56 @@ enum StreamTheme {
     private static func rgb(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(red: r / 255, green: g / 255, blue: b / 255) }
     static func background(for appearance: AppAppearance) -> Color {
         switch appearance {
-        case .light: return rgb(242, 242, 247)
+        case .light: return rgb(16, 11, 12)
         case .dark: return rgb(8, 7, 6)
         case .ghost: return rgb(10, 10, 11)
-        case .nebula: return rgb(6, 6, 9)
+        case .nebula: return rgb(8, 15, 13)
         }
     }
     static func panel(for appearance: AppAppearance) -> Color {
         switch appearance {
-        case .light: return rgb(255, 255, 255)
+        case .light: return rgb(33, 20, 22)
         case .dark: return rgb(24, 20, 16)
         case .ghost: return rgb(20, 20, 22)
-        case .nebula: return rgb(14, 14, 20)
+        case .nebula: return rgb(18, 34, 28)
         }
     }
-    static func card(for appearance: AppAppearance) -> Color { panel(for: appearance) }
+    static func card(for appearance: AppAppearance) -> Color {
+        switch appearance {
+        case .light: return rgb(48, 32, 36)
+        case .nebula: return rgb(29, 52, 42)
+        default: return panel(for: appearance)
+        }
+    }
     static func text(for appearance: AppAppearance) -> Color {
         switch appearance {
-        case .light: return rgb(28, 28, 30)
+        case .light: return rgb(255, 244, 232)
         case .dark: return rgb(247, 244, 239)
         case .ghost: return .white
-        case .nebula: return rgb(237, 235, 245)
+        case .nebula: return rgb(241, 248, 244)
         }
     }
     static func muted(for appearance: AppAppearance) -> Color {
         switch appearance {
-        case .light: return rgb(107, 114, 128)
+        case .light: return rgb(184, 166, 160)
         case .dark: return rgb(176, 164, 148)
         case .ghost: return rgb(161, 161, 170)
-        case .nebula: return rgb(143, 141, 163)
+        case .nebula: return rgb(156, 181, 170)
         }
     }
     static func accent(for appearance: AppAppearance) -> Color {
         switch appearance {
         case .ghost: return .white
-        case .nebula: return rgb(167, 139, 250)
+        case .nebula: return rgb(16, 185, 129)
         case .dark: return rgb(232, 148, 74)
-        case .light: return rgb(229, 9, 20)
+        case .light: return rgb(255, 107, 33)
         }
     }
     static func accentFill(for appearance: AppAppearance) -> LinearGradient {
         let colors: [Color]
         switch appearance {
-        case .nebula: colors = [rgb(167, 139, 250), rgb(34, 211, 238)]
+        case .nebula: colors = [rgb(16, 185, 129), rgb(167, 243, 208)]
+        case .light: colors = [rgb(255, 107, 33), rgb(201, 52, 50)]
         case .dark: colors = [rgb(242, 166, 90), rgb(214, 92, 70)]
         default: colors = [accent(for: appearance), accent(for: appearance)]
         }
@@ -859,6 +866,7 @@ enum StreamTheme {
     static func onAccent(for appearance: AppAppearance) -> Color {
         switch appearance {
         case .ghost, .nebula: return rgb(6, 6, 9)
+        case .light: return rgb(16, 11, 12)
         default: return .white
         }
     }

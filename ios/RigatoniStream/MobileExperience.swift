@@ -442,19 +442,12 @@ struct MobileGuideView: View {
                             }
                         }
                     }
-                    EPGRefreshControl(channels: Array(items.dropFirst(page * 40).prefix(40)))
+                    EPGRefreshControl(channels: Array(ordered.prefix(40)))
                     if loading { ProgressView("Loading guide…") }
                     if !error.isEmpty { Text(error); Button("Retry") { retry += 1 } }
                     if !loading && ordered.isEmpty && error.isEmpty && model.providerReady { Text("No visible channels in this category.").foregroundStyle(.secondary) }
-                    ForEach(Array(ordered.dropFirst(page * 40).prefix(40)), id: \.scopedID) { item in
+                    ForEach(ordered, id: \.scopedID) { item in
                         MobileGuideRow(item: item, pinned: pinned.contains(item.scopedID), togglePin: { togglePin(item.scopedID) }) { playing = item }
-                    }
-                    if ordered.count > 40 {
-                        HStack {
-                            Button("Previous") { page -= 1 }.disabled(page == 0)
-                            Spacer(); Text("Page \(page + 1)").font(.caption); Spacer()
-                            Button("Next") { page += 1 }.disabled((page + 1) * 40 >= ordered.count)
-                        }
                     }
                 }.padding(18)
             }.background { StreamBackdrop() }

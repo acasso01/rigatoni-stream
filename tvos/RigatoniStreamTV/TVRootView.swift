@@ -160,7 +160,14 @@ struct TVRootView: View {
     /// Selecting a top navigation tab opens it and moves focus into its page.
     private func enterContent(_ preferred: TVSection? = nil) {
         let section = preferred ?? focusedItem ?? selection
-        if selection != section { selection = section }
+        if selection != section {
+            switch selection {
+            case .movies: model.catalog.cancelSection(.movies)
+            case .live: model.catalog.cancelSection(.live)
+            default: break
+            }
+            selection = section
+        }
         contentOwnsFocus = true
         entryGrace = true
         let token = UUID()

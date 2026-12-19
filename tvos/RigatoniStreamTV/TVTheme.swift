@@ -18,14 +18,14 @@ enum TVTheme {
     /// so focused items get a strong dark overlay instead.
     static var focusFill: Color {
         switch StreamTheme.appearance {
-        case .light: return Color.black.opacity(0.32)
+        case .light: return StreamTheme.accent.opacity(0.28)
         default: return StreamTheme.accent.opacity(0.28)
         }
     }
     /// Focus ring: near-black on Light (white was invisible), white on dark themes.
     static var focusRing: Color {
         switch StreamTheme.appearance {
-        case .light: return Color.black.opacity(0.9)
+        case .light: return .white
         default: return Color.white
         }
     }
