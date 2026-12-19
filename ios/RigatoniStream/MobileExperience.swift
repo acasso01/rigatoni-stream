@@ -103,6 +103,13 @@ struct MobileRootView: View {
                 .environmentObject(model)
                 .environmentObject(model.catalog)
         }
+        .onChange(of: section) { old, _ in
+            switch old {
+            case .movies: model.catalog.cancelSection(.movies)
+            case .live: model.catalog.cancelSection(.live)
+            default: break
+            }
+        }
         .overlay(alignment: .top) {
             if demoMode {
                 HStack {
