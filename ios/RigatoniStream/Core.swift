@@ -731,7 +731,7 @@ final class AccountAPI {
             signedIn = false
             provider = Provider(); providerName = ""; gateway = ""; activeLocalID = nil
             activateDeviceProvider()
-            resetGateway(); libraryRevision += 1; settingsVisible = false
+            resetGateway(); libraryRevision += 1
             notice = "Your Ant Streams account has been permanently deleted."
         } catch { notice = "Account deletion failed. Please try again. " + error.localizedDescription }
     }

@@ -446,12 +446,7 @@ struct TVSettingsView: View {
             .tvAdoptContentFocusScope()
             .focusSection()
             .background { StreamBackdrop() }
-            .confirmationDialog("Permanently delete your account and its saved data?", isPresented: $deletingAccount, titleVisibility: .visible) {
-                Button("Delete account permanently", role: .destructive) { Task { await model.deleteAccount() } }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This deletes your Ant Streams account, synced providers and account data. Device-only providers are kept.")
-            }
+            .sheet(isPresented: $deletingAccount) { DeleteAccountView().environmentObject(model) }
             .confirmationDialog(
                 model.signedIn ? "Delete your saved provider and gateway from your account?" : "Remove this provider from this device?",
                 isPresented: $deleting, titleVisibility: .visible
