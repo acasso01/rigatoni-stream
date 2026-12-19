@@ -2,6 +2,14 @@
 
 # Ant Streams
 
+## Playback and library updates
+
+The native iPhone and Apple TV players use an overlay with playback controls, track settings and a VLC option. Controls hide during playback and reappear on interaction. Live playback provides channel navigation and program information when available. The separate Guide tab has been removed.
+
+Native catalogs use account-scoped SQLite storage and a full-text search index. Catalog requests are bounded when a provider cannot return a complete catalog. Library settings provide refresh and cache controls. Episodes and playback URLs are requested on demand. The legacy browser player uses a separate overlay and fullscreen fallback.
+
+Playback compatibility depends on the source, device and browser. Native device playback, Tesla browser behavior and provider-specific performance require testing against the actual environment.
+
 Interactive IPTV PWA design preview. No live streams, provider accounts, or copyrighted content are included.
 
 ## Install on iPhone

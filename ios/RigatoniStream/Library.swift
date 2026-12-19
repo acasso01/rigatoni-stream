@@ -775,8 +775,10 @@ enum CatalogLoader {
             }
         }
         try Task.checkCancellation()
-        if let limitNotice { return CatalogLoadResult(items: index.items, notice: limitNotice) }
-        return CatalogLoadResult(items: index.items, notice: failed == 0 ? "" : "\(failed) categories could not be loaded. Showing available results; Retry will refresh the catalog.")
+        let order = Dictionary(categoryIDs.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        let items = index.items.sorted { (order[$0.categoryID] ?? Int.max) < (order[$1.categoryID] ?? Int.max) }
+        if let limitNotice { return CatalogLoadResult(items: items, notice: limitNotice) }
+        return CatalogLoadResult(items: items, notice: failed == 0 ? "" : "\(failed) categories could not be loaded. Showing available results; Retry will refresh the catalog.")
     }
 }
 
