@@ -235,6 +235,7 @@ struct TVSettingsView: View {
     @AppStorage("rigatoni-appearance") private var appearance = "dark"
     @AppStorage("ant-library-mode") private var libraryModeRaw = LibraryMode.separate.rawValue
     @State private var deleting = false
+    @State private var deletingAccount = false
     @State private var visiblePassword = false
     @State private var pendingRemoval: String?
     @AppStorage("rigatoni-live-buffer-ms") private var liveBuffer = 1500
@@ -427,6 +428,8 @@ struct TVSettingsView: View {
                             if model.signedIn {
                                 Button("Sign out") { Task { await model.signOut() } }
                                     .buttonStyle(.card).disabled(model.busy)
+                                Button("Delete account") { deletingAccount = true }
+                                    .buttonStyle(.card).disabled(model.busy)
                             }
                         }
                     }
@@ -443,6 +446,12 @@ struct TVSettingsView: View {
             .tvAdoptContentFocusScope()
             .focusSection()
             .background { StreamBackdrop() }
+            .confirmationDialog("Permanently delete your account and its saved data?", isPresented: $deletingAccount, titleVisibility: .visible) {
+                Button("Delete account permanently", role: .destructive) { Task { await model.deleteAccount() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This deletes your Ant Streams account, synced providers and account data. Device-only providers are kept.")
+            }
             .confirmationDialog(
                 model.signedIn ? "Delete your saved provider and gateway from your account?" : "Remove this provider from this device?",
                 isPresented: $deleting, titleVisibility: .visible

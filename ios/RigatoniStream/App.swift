@@ -193,6 +193,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var providers = false
     @State private var deleting = false
+    @State private var deletingAccount = false
     @State private var visiblePassword = false
     @State private var addingProvider = false
     @State private var showAccount = false
@@ -313,6 +314,7 @@ struct SettingsView: View {
                         if let email = model.account.session?.user.email { Text("Signed in as \(email)") }
                         Text("Your Ant Streams account syncs provider settings. Playback still connects directly to your provider.").font(.footnote).foregroundStyle(.secondary)
                         Button("Sign out", role: .destructive) { Task { await model.signOut() } }.disabled(model.busy)
+                        Button("Delete account", role: .destructive) { deletingAccount = true }.disabled(model.busy)
                     } else {
                         Text("Optional. Sign in to sync provider settings across your Ant Streams account. This does not change the direct playback route.").font(.footnote).foregroundStyle(.secondary)
                         Button("Sign in to sync") { showAccount = true }.disabled(model.busy)
@@ -329,6 +331,12 @@ struct SettingsView: View {
             .sheet(isPresented: $providers) { ProviderManagerView() }
             .sheet(isPresented: $showAccount) { LoginView().environmentObject(model) }
             .sheet(isPresented: $addingProvider) { AddLocalProviderSheet() }
+            .confirmationDialog("Permanently delete your account and its saved data?", isPresented: $deletingAccount, titleVisibility: .visible) {
+                Button("Delete account permanently", role: .destructive) { Task { await model.deleteAccount() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This deletes your Ant Streams account, synced providers and account data. Device-only providers are kept.")
+            }
             .confirmationDialog(model.signedIn ? "Delete your saved provider and gateway from your account?" : "Remove this provider from this device?", isPresented: $deleting, titleVisibility: .visible) {
                 Button(model.signedIn ? "Delete settings" : "Remove provider", role: .destructive) { Task { await model.deleteSettings() } }
             }

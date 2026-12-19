@@ -425,6 +425,13 @@ final class AccountAPI {
         _ = try? await send(path: "auth/v1/logout", method: "POST")
         session = nil; SessionKeychain.clear()
     }
+    func deleteAccount() async throws {
+        let data = try await send(path: "functions/v1/delete-account", method: "POST")
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard result?["deleted"] as? Bool == true else { throw AppFailure("Account deletion was not confirmed. Please retry.") }
+        session = nil
+        SessionKeychain.clear()
+    }
     func loadSettings() async throws -> (provider: Provider, gateway: String, name: String) {
         let user = try JSONDecoder().decode(AccountUser.self, from: await send(path: "auth/v1/user"))
         let data = try await send(path: "functions/v1/provider-vault")
@@ -710,6 +717,23 @@ final class AccountAPI {
                 notice = "No provider is saved on this device."
             }
         } catch { notice = error.localizedDescription }
+    }
+    func deleteAccount() async {
+        guard !busy, account.session != nil else { return }
+        busy = true; defer { busy = false }
+        let scope = catalogCacheScope
+        let preferencesKey = preferenceKey
+        do {
+            try await account.deleteAccount()
+            warmup?.cancel()
+            await PersistentCatalogIndex.shared.clear(scope: scope)
+            if let preferencesKey { UserDefaults.standard.removeObject(forKey: preferencesKey) }
+            signedIn = false
+            provider = Provider(); providerName = ""; gateway = ""; activeLocalID = nil
+            activateDeviceProvider()
+            resetGateway(); libraryRevision += 1; settingsVisible = false
+            notice = "Your Ant Streams account has been permanently deleted."
+        } catch { notice = "Account deletion failed. Please try again. " + error.localizedDescription }
     }
     func signOut() async {
         busy = true; defer { busy = false }
