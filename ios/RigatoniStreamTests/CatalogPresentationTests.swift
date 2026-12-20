@@ -8,6 +8,21 @@ import XCTest
 #endif
 
 final class CatalogPresentationTests: XCTestCase {
+    func testSeriesSearchFindsOfficeAcrossCategories() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let index = PersistentCatalogIndex(databaseURL: directory.appendingPathComponent("catalog.sqlite"))
+        let provider = Provider()
+        let office = SeriesItem(id: "101", name: "The Office", poster: nil, categoryID: "2")
+        let other = SeriesItem(id: "102", name: "Office Hours", poster: nil, categoryID: "1")
+        await index.storeSeries([office, other], scope: "test", categoryID: nil, provider: provider)
+        let matches = await index.searchSeries(scope: "test", query: "The Office", categoryIDs: ["1", "2"])
+        let scoped = await index.searchSeries(scope: "test", query: "The Office", categoryIDs: ["1"])
+        XCTAssertEqual(matches.map(\.id), ["101"])
+        XCTAssertTrue(scoped.isEmpty)
+    }
+
     func testPersistentSeriesIndexSurvivesSnapshotAndScopesSearch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

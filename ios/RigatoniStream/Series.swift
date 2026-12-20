@@ -357,7 +357,7 @@ final class SeriesStore: ObservableObject {
     /// category last browsed, so search then uses the same category-scoped
     /// requests as the browser. Results stay in the session catalog so repeat
     /// searches do not hammer the provider. Plain HTTP uses the same API URL.
-    func loadAllSeries(update: (([SeriesItem], String) -> Void)? = nil) async -> [SeriesItem] {
+    func loadAllSeries(emitPartial: Bool = true, matchingQuery: String? = nil, update: (([SeriesItem], String) -> Void)? = nil) async -> [SeriesItem] {
         searchNotice = ""
         if let unavailableReason { searchNotice = unavailableReason; return [] }
         if categories.isEmpty {
@@ -438,8 +438,20 @@ final class SeriesStore: ObservableObject {
             }
             return SeriesSearchScope.visible(items, categories: categories, preferences: model.preferences)
         }
+        // Search only newly received batches while the first catalog sync runs.
+        // Rebuilding and filtering the entire library after every response stalls the UI.
+        var matched: [SeriesItem] = []
+        var matchedIDs = Set<String>()
+        func addMatches(_ batch: [SeriesItem]) {
+            guard let matchingQuery else { return }
+            for item in batch where item.name.localizedCaseInsensitiveContains(matchingQuery)
+                || model.preferences.seriesTitle(item).localizedCaseInsensitiveContains(matchingQuery) {
+                if matchedIDs.insert(item.scopedID).inserted { matched.append(item) }
+            }
+        }
+        if matchingQuery != nil { for batch in batches.values { addMatches(batch) } }
         var completed = allowed.count - missing.count
-        update?(merged(), "\(completed) of \(allowed.count) categories")
+        update?(matchingQuery != nil ? matched : (emitPartial ? merged() : []), "\(completed) of \(allowed.count) categories")
         if missing.isEmpty { return merged() }
         let requests: [(Int, String, String, Provider?, UUID?)] = missing.map { index, category in
             if model.libraryMode == .combined,
@@ -470,13 +482,15 @@ final class SeriesStore: ObservableObject {
                 completed += 1
                 if let items {
                     batches[index] = items
+                    if matchingQuery != nil { addMatches(items) }
                     model.catalog.cacheSeries(items, categoryID: categoryID)
                     if model.libraryMode == .separate, model.provider.kind == .xtream {
                         await PersistentCatalogIndex.shared.storeSeries(items, scope: model.catalogCacheScope, categoryID: categoryID, provider: model.provider)
                     }
                 } else { failures += 1 }
-                let partial = merged()
-                update?(partial, "\(completed) of \(allowed.count) categories")
+                if update != nil {
+                    update?(matchingQuery != nil ? matched : (emitPartial ? merged() : []), "\(completed) of \(allowed.count) categories")
+                }
                 if reachedLimit {
                     group.cancelAll()
                     break
@@ -517,8 +531,8 @@ final class SeriesStore: ObservableObject {
             update?(visible, "")
             return visible
         }
-        let all = await loadAllSeries { items, progress in
-            update?(SeriesSearchScope.matching(items, query: term, categories: self.categories, preferences: self.model.preferences), progress)
+        let all = await loadAllSeries(emitPartial: false, matchingQuery: term) { matches, progress in
+            update?(matches, progress)
         }
         guard !Task.isCancelled else { return [] }
         return SeriesSearchScope.matching(all, query: term, categories: categories, preferences: model.preferences)

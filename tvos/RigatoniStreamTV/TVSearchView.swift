@@ -146,6 +146,15 @@ struct TVSearchView: View {
             }
         }
         .background { StreamBackdrop() }
+        .task(id: "\(normalizedQuery)-\(includesSeries)-\(model.libraryRevision)-\(retry)") {
+            guard hasQuery, includesSeries, model.providerReady else {
+                seriesRequest = UUID(); seriesLoading = false; seriesComplete = false
+                allSeries = []; seriesGroups = []; seriesDataRevision += 1
+                return
+            }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            await loadSeries(normalizedQuery)
+        }
         .task(id: groupingKey) {
             let key = groupingKey
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
@@ -172,21 +181,18 @@ struct TVSearchView: View {
             if scope == "all" {
                 async let movies: Void = load(.movies)
                 async let live: Void = load(.live)
-                async let series: Void = loadSeries()
-                _ = await (movies, live, series)
+                _ = await (movies, live)
             } else if scope == LibraryKind.movies.rawValue {
                 await load(.movies)
             } else if scope == LibraryKind.live.rawValue {
                 await load(.live)
-            } else if scope == "series" {
-                await loadSeries()
             }
         }
         .task(id: "\(query)-\(filter)-\(catalog.revision)-\(model.libraryRevision)") {
             limit = 60
             guard hasQuery else { results = []; return }
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            let snapshot = LibraryKind.allCases.flatMap { kind in
+            let snapshot = LibraryKind.allCases.filter { choiceIncludes($0, filter: filter) }.flatMap { kind in
                 let categories = catalog.knownCategories(kind: kind)
                 return (catalog.searchable[kind] ?? []).filter {
                     model.preferences.accepts($0, categories: categories)
@@ -207,32 +213,22 @@ struct TVSearchView: View {
             if !Task.isCancelled && !result.notice.isEmpty { notices.append("\(kind.title): \(result.notice)") }
         } catch { if !Task.isCancelled { notices.append("\(kind.title): \(error.localizedDescription)") } }
     }
-    private func loadSeries() async {
-        // Each request owns its store. A cancelled All search must not clear
-        // the loading/results state of a newer TV Shows filter request.
+    private func loadSeries(_ term: String) async {
         let request = UUID()
         seriesRequest = request
         let store = SeriesStore(model: model)
         seriesStore = store
-        allSeries = []
-        seriesGroups = []
-        seriesDataRevision += 1
-        seriesLoading = true
-        seriesComplete = false
-        seriesProgress = ""
-        seriesNotice = ""
+        allSeries = []; seriesGroups = []; seriesDataRevision += 1
+        seriesLoading = true; seriesComplete = false; seriesProgress = ""; seriesNotice = ""
         defer { if seriesRequest == request { seriesLoading = false } }
-        let items = await store.loadAllSeries { items, progress in
+        let items = await store.searchSeries(term) { matches, progress in
             guard !Task.isCancelled, seriesRequest == request else { return }
-            allSeries = items
-            seriesDataRevision += 1
+            allSeries = matches; seriesDataRevision += 1
             seriesProgress = progress
         }
         guard !Task.isCancelled, seriesRequest == request else { return }
-        allSeries = items
-        seriesDataRevision += 1
-        seriesNotice = store.searchNotice
-        seriesComplete = true
+        allSeries = items; seriesDataRevision += 1
+        seriesNotice = store.searchNotice; seriesComplete = true
     }
 
     private func openResult(_ item: CatalogItem) {

@@ -558,6 +558,10 @@ struct SearchHit: Identifiable {
     var id: String { "\(item.kind.rawValue):\(item.scopedID)" }
 }
 
+func choiceIncludes(_ kind: LibraryKind, filter: String) -> Bool {
+    filter == "all" || kind.rawValue == filter
+}
+
 enum UnifiedSearch {
     static func matches(_ items: [CatalogItem], query: String, filter: String) -> [SearchHit] {
         let matching = CatalogIndex.matches(items, query: query).filter { filter == "all" || $0.kind.rawValue == filter }
@@ -577,6 +581,7 @@ struct GlobalSearchView: View {
     @State private var seriesStore: SeriesStore?
     @State private var allSeries: [SeriesItem] = []
     @State private var seriesNotice = ""
+    @State private var seriesLoading = false
     @State private var selectedSeries: SeriesItem?
     @State private var limit = 60
     @State private var retry = 0
@@ -626,6 +631,7 @@ struct GlobalSearchView: View {
                         }
                         if results.count > limit { Button("More results") { limit += 60 } }
                         if filter == "all" || filter == "series" {
+                            if seriesLoading { ProgressView("Searching TV shows…") }
                             if !seriesNotice.isEmpty { Text(seriesNotice).font(.caption).foregroundStyle(.secondary) }
                             let seriesMatches = SeriesSearchScope.matching(allSeries, query: query, categories: seriesStore?.categories ?? [], preferences: model.preferences)
                             if !seriesMatches.isEmpty {
@@ -644,7 +650,7 @@ struct GlobalSearchView: View {
                                 }
                             }
                         }
-                        if catalog.progress.isEmpty && results.isEmpty { Text("No matching titles in the loaded catalogs.").foregroundStyle(.secondary) }
+                        if catalog.progress.isEmpty && results.isEmpty && allSeries.isEmpty && !seriesLoading && (filter == "series" || filter != "all" || seriesNotice.isEmpty) { Text("No matching titles in the loaded catalogs.").foregroundStyle(.secondary) }
                     }
                 }.padding()
             }.background { StreamBackdrop() }
@@ -659,21 +665,25 @@ struct GlobalSearchView: View {
                     // Three media types at most, never one network request per keystroke.
                     async let movies: Void = load(.movies)
                     async let live: Void = load(.live)
-                    async let series: Void = loadSeries()
-                    _ = await (movies, live, series)
+                    _ = await (movies, live)
                 } else if scope == LibraryKind.movies.rawValue {
                     await load(.movies)
                 } else if scope == LibraryKind.live.rawValue {
                     await load(.live)
-                } else if scope == "series" {
-                    await loadSeries()
                 }
+            }
+            .task(id: "\(query)-\(filter)-\(model.libraryRevision)-\(retry)") {
+                guard hasQuery, (filter == "all" || filter == "series"), model.providerReady else {
+                    allSeries = []; seriesNotice = ""; seriesLoading = false; return
+                }
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                await loadSeries(query)
             }
             .task(id: "\(query)-\(filter)-\(catalog.revision)-\(model.libraryRevision)") {
                 limit = 60
                 guard hasQuery else { results = []; return }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                let snapshot = LibraryKind.allCases.flatMap { kind in
+                let snapshot = LibraryKind.allCases.filter { choiceIncludes($0, filter: filter) }.flatMap { kind in
                     (catalog.searchable[kind] ?? []).filter { model.preferences.accepts($0, categories: catalog.knownCategories(kind: kind)) }
                 }
                 let term = query; let choice = filter
@@ -693,14 +703,17 @@ struct GlobalSearchView: View {
             if !Task.isCancelled && !result.notice.isEmpty { notices.append("\(kind.title): \(result.notice)") }
         } catch { if !Task.isCancelled { notices.append("\(kind.title): \(error.localizedDescription)") } }
     }
-    private func loadSeries() async {
-        if seriesStore == nil { seriesStore = SeriesStore(model: model) }
-        guard let store = seriesStore else { return }
-        let items = await store.loadAllSeries { items, _ in
+    private func loadSeries(_ term: String) async {
+        let store = SeriesStore(model: model)
+        seriesStore = store
+        allSeries = []; seriesNotice = ""
+        seriesLoading = true
+        let items = await store.searchSeries(term) { matches, _ in
             guard !Task.isCancelled else { return }
-            allSeries = items
+            allSeries = matches
         }
         guard !Task.isCancelled else { return }
+        seriesLoading = false
         allSeries = items
         seriesNotice = store.searchNotice
     }
