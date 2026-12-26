@@ -28,6 +28,9 @@ final class SessionCatalog: ObservableObject {
     private let maximumCachedSeriesItems = 60_000
     private var movieSourcesCache: [String: [CatalogItem]] = [:]
     private var movieSourcesOrder: [String] = []
+    /// Kinds with a stale-while-revalidate background refresh already running.
+    private var refreshing: Set<LibraryKind> = []
+    private var categoryRefreshing: Set<LibraryKind> = []
 
     func cachedMovieSources(for item: CatalogItem, scope: String) -> [CatalogItem]? {
         let key = scope + "|" + MovieTitle.identity(item)
@@ -65,6 +68,7 @@ final class SessionCatalog: ObservableObject {
         jobs.values.forEach { $0.cancel() }; fullJobs.values.forEach { $0.cancel() }
         combinedFullJobs.values.forEach { $0.cancel() }
         jobs = [:]; fullJobs = [:]; combinedFullJobs = [:]; batches = [:]; batchOrder = []
+        refreshing = []; categoryRefreshing = []
         completed = [:]; combinedCompleted = [:]; categoryLists = [:]; combinedCategoryLists = [:]
         fullSeries = nil; seriesFullChecked = false; clearSeriesCache()
         movieSourcesCache.removeAll(); movieSourcesOrder.removeAll()
@@ -120,8 +124,13 @@ final class SessionCatalog: ObservableObject {
         if let cached = categoryLists[kind] { return cached }
         let epoch = generation
         if model.provider.kind == .xtream,
-           let cached = await PersistentCatalogIndex.shared.loadCategories(scope: model.catalogCacheScope, kind: kind.rawValue) {
+           let cached = await PersistentCatalogIndex.shared.loadCategories(scope: model.catalogCacheScope, kind: kind.rawValue, allowStale: true) {
             categoryLists[kind] = cached
+            // Stale-while-revalidate: serve the cached list now, refresh the
+            // stored copy in the background for the next launch/search.
+            if await !PersistentCatalogIndex.shared.categoriesAreFresh(scope: model.catalogCacheScope, kind: kind.rawValue) {
+                refreshCategoriesInBackground(kind: kind, model: model)
+            }
             return cached
         }
         let result = try await fetchCategories(kind: kind, provider: model.provider)
@@ -171,6 +180,73 @@ final class SessionCatalog: ObservableObject {
             return CatalogCategory(id: id, name: row["category_name"] as? String ?? "Category")
         }
     }
+    private func refreshCategoriesInBackground(kind: LibraryKind, model: AppModel) {
+        guard !categoryRefreshing.contains(kind) else { return }
+        categoryRefreshing.insert(kind)
+        let epoch = generation
+        Task { @MainActor in
+            defer { categoryRefreshing.remove(kind) }
+            guard let result = try? await fetchCategories(kind: kind, provider: model.provider),
+                  epoch == generation else { return }
+            if model.preferences.observeCategories(result, section: CatalogSection(kind)) { model.savePreferences() }
+            if categoryLists[kind] != result {
+                categoryLists[kind] = result
+                revision += 1
+            }
+            await PersistentCatalogIndex.shared.storeCategories(result, scope: model.catalogCacheScope, kind: kind.rawValue)
+        }
+    }
+    /// Bounded parallel fan-out over categories (4 at a time), preserving
+    /// category order and de-duplicating by item ID. Replaces the old fully
+    /// sequential loops, which paid one provider round trip per category.
+    private func fetchInParallel(categoryIDs: [String],
+                                 fetch: @escaping (String) async throws -> [CatalogItem]) async throws -> (items: [CatalogItem], failed: Int) {
+        var batches: [Int: [CatalogItem]] = [:]
+        var failed = 0
+        let concurrency = min(4, categoryIDs.count)
+        var next = 0
+        await withTaskGroup(of: (Int, Result<[CatalogItem], Error>).self) { group in
+            func enqueue(_ offset: Int) {
+                let category = categoryIDs[offset]
+                group.addTask {
+                    do { return (offset, .success(try await fetch(category))) }
+                    catch { return (offset, .failure(error)) }
+                }
+            }
+            while next < concurrency { enqueue(next); next += 1 }
+            while let (offset, outcome) = await group.next() {
+                if Task.isCancelled { group.cancelAll(); break }
+                switch outcome {
+                case .success(let batch): batches[offset] = batch
+                case .failure(let error):
+                    if error is CancellationError {
+                        if Task.isCancelled { group.cancelAll() }
+                    } else { failed += 1 }
+                }
+                if Task.isCancelled { break }
+                if next < categoryIDs.count { enqueue(next); next += 1 }
+            }
+        }
+        try Task.checkCancellation()
+        var result: [CatalogItem] = []
+        var seen = Set<String>()
+        for offset in categoryIDs.indices {
+            for item in batches[offset] ?? [] where seen.insert(item.id).inserted { result.append(item) }
+        }
+        return (result, failed)
+    }
+    /// Warm the movie catalog before the user types: if the disk snapshot is
+    /// stale (or absent), kick off the same load search uses, at background
+    /// priority. Deduplicated by the loadAll job table, so calling this from
+    /// sign-in, the Movies tab and the Search tab is cheap.
+    func prefetchSearchCatalog(model: AppModel) {
+        guard model.providerReady else { return }
+        let epoch = generation
+        Task(priority: .background) { @MainActor in
+            guard epoch == generation else { return }
+            _ = try? await loadAll(kind: .movies, model: model)
+        }
+    }
     func items(kind: LibraryKind, category: String?, model: AppModel) async throws -> [CatalogItem] {
         if model.libraryMode == .combined { return try await combinedItems(kind: kind, category: category, model: model) }
         let key = "\(kind.rawValue):\(category ?? "all")"
@@ -191,6 +267,12 @@ final class SessionCatalog: ObservableObject {
                     revision += 1
                     return disk
                 }
+                if let stale = await PersistentCatalogIndex.shared.loadSnapshot(scope: model.catalogCacheScope, kind: kind, categoryIDs: enabledIDs, allowStale: true),
+                   !stale.isEmpty {
+                    if searchable[kind] == nil { searchable[kind] = stale; revision += 1 }
+                    refreshInBackground(kind: kind, model: model)
+                    return stale
+                }
             }
         }
         if let job = jobs[key] { return try await job.value }
@@ -201,13 +283,10 @@ final class SessionCatalog: ObservableObject {
                 let enabled = categories.filter { model.preferences.allows($0, section: CatalogSection(kind)) }
                 guard !enabled.isEmpty else { return [CatalogItem]() }
                 if enabled.count < categories.count {
-                    var result: [CatalogItem] = []
-                    var seen = Set<String>()
-                    for entry in enabled {
-                        try Task.checkCancellation()
-                        for item in try await self.fetchItems(kind: kind, category: entry.id, provider: model.provider) where seen.insert(item.id).inserted {
-                            result.append(item)
-                        }
+                    // Filtered subset: bounded parallel fan-out instead of
+                    // one sequential provider round trip per category.
+                    let (result, _) = try await self.fetchInParallel(categoryIDs: enabled.map(\.id)) { category in
+                        try await self.fetchItems(kind: kind, category: category, provider: model.provider)
                     }
                     return result
                 }
@@ -284,26 +363,23 @@ final class SessionCatalog: ObservableObject {
             return preferences.allows(CatalogCategory(id: id, name: category.name), section: CatalogSection(kind))
         }
         guard !allowed.isEmpty else { return [] }
+        // One unscoped request even when filters hide categories; the subset
+        // is applied client-side. Fewer, larger requests beat a fan-out of
+        // per-category round trips, and payloads are already size-bounded.
         let full: [CatalogItem]?
-        do { full = allowed.count == listed.count ? try await fetchItems(kind: kind, category: nil, provider: provider) : nil }
+        do { full = try await fetchItems(kind: kind, category: nil, provider: provider) }
         catch is CancellationError { throw CancellationError() }
         catch { full = nil }
-        if let full, !listedOK || CatalogCoverage.isComplete(categoryIDs: full.map(\.categoryID), categoryCount: listed.count) {
-            return full
+        if let full, CatalogCoverage.isComplete(categoryIDs: full.map(\.categoryID), categoryCount: listed.count) {
+            let allowedIDs = Set(allowed.map(\.id))
+            let filtered = full.filter { $0.categoryID.isEmpty || allowedIDs.contains($0.categoryID) }
+            if !filtered.isEmpty { return filtered }
+            // Payload spanned the library but nothing fell in the enabled
+            // categories; fall through to per-category requests to be sure.
         }
         guard listedOK else { throw AppFailure("The provider catalog could not be loaded.") }
-        var items: [CatalogItem] = []
-        var seen = Set<String>()
-        var failed = 0
-        for category in allowed {
-            try Task.checkCancellation()
-            do {
-                let batch = try await fetchItems(kind: kind, category: category.id, provider: provider)
-                for item in batch where seen.insert(item.id).inserted { items.append(item) }
-            } catch {
-                try Task.checkCancellation()
-                failed += 1
-            }
+        let (items, failed) = try await fetchInParallel(categoryIDs: allowed.map(\.id)) { category in
+            try await self.fetchItems(kind: kind, category: category, provider: provider)
         }
         if items.isEmpty && (failed > 0 || full == nil) { throw AppFailure("The provider catalog could not be loaded.") }
         return items
@@ -332,19 +408,68 @@ final class SessionCatalog: ObservableObject {
                 completed[kind] = result; searchable[kind] = disk; progress[kind] = nil; revision += 1
                 return result
             }
+            // Stale-while-revalidate: an expired snapshot (or one stored
+            // under a previous filter signature) is served immediately so
+            // search never waits on a full reload; fresh results swap in
+            // when the background refresh lands.
+            if let stale = await PersistentCatalogIndex.shared.loadSnapshot(scope: model.catalogCacheScope, kind: kind, categoryIDs: enabledIDs, allowStale: true),
+               !stale.isEmpty {
+                if searchable[kind] == nil { searchable[kind] = stale; revision += 1 }
+                refreshInBackground(kind: kind, model: model)
+                return CatalogLoadResult(items: stale, notice: "")
+            }
         }
+        return try await runFullLoad(kind: kind, model: model)
+    }
+    private func refreshInBackground(kind: LibraryKind, model: AppModel) {
+        guard !refreshing.contains(kind), fullJobs[kind] == nil else { return }
+        refreshing.insert(kind)
+        Task(priority: .background) { @MainActor in
+            defer { refreshing.remove(kind) }
+            _ = try? await runFullLoad(kind: kind, model: model)
+        }
+    }
+    private func runFullLoad(kind: LibraryKind, model: AppModel) async throws -> CatalogLoadResult {
         if let job = fullJobs[kind] { return try await job.value }
         let epoch = generation
         let task = Task { @MainActor in
             let categories = try await self.categories(kind: kind, model: model)
             let enabled = categories.filter { model.preferences.allows($0, section: CatalogSection(kind)) }
             guard !enabled.isEmpty else { return CatalogLoadResult(items: [], notice: "") }
-            return try await CatalogLoader.load(categoryIDs: enabled.map(\.id), preferFullCatalog: enabled.count == categories.count, fetch: { category in
-                try await self.items(kind: kind, category: category, model: model)
+            let enabledIDs = Set(enabled.map(\.id))
+            // Always try one unscoped full-catalog request first, even when
+            // US/English filters hide categories, and apply the subset
+            // client-side. The old gate (enabled == all) forced the slow
+            // per-category fan-out for exactly the default filter setup.
+            var result = try await CatalogLoader.load(categoryIDs: enabled.map(\.id), preferFullCatalog: true, fetch: { category in
+                if let category { return try await self.items(kind: kind, category: category, model: model) }
+                return try await self.fetchItems(kind: kind, category: nil, provider: model.provider)
             }, progress: { partial, message in
                 guard !Task.isCancelled, epoch == self.generation else { return }
-                self.searchable[kind] = partial; self.progress[kind] = message; self.revision += 1
+                // Never blank out stale results already on screen while a
+                // background refresh is still loading.
+                if !partial.isEmpty || self.searchable[kind]?.isEmpty != false {
+                    self.searchable[kind] = partial
+                }
+                self.progress[kind] = message; self.revision += 1
             })
+            let filtered = result.items.filter { $0.categoryID.isEmpty || enabledIDs.contains($0.categoryID) }
+            if filtered.isEmpty, !result.items.isEmpty, result.notice.isEmpty {
+                // Full payload spanned the library but nothing fell in the
+                // enabled categories; verify with per-category requests.
+                result = try await CatalogLoader.load(categoryIDs: enabled.map(\.id), preferFullCatalog: false, fetch: { category in
+                    try await self.items(kind: kind, category: category, model: model)
+                }, progress: { partial, message in
+                    guard !Task.isCancelled, epoch == self.generation else { return }
+                    if !partial.isEmpty || self.searchable[kind]?.isEmpty != false {
+                        self.searchable[kind] = partial
+                    }
+                    self.progress[kind] = message; self.revision += 1
+                })
+            } else {
+                result = CatalogLoadResult(items: filtered, notice: result.notice)
+            }
+            return result
         }
         fullJobs[kind] = task
         do {
@@ -493,6 +618,9 @@ struct MoviesHomeView: View {
                 featuredLoading = true
                 defer { featuredLoading = false }
                 guard model.providerReady, !demoMode else { return }
+                // Warm the full movie catalog in the background while the
+                // shelves render, so Search is instant when opened next.
+                catalog.prefetchSearchCatalog(model: model)
                 do {
                     let loaded = try await catalog.categories(kind: .movies, model: model)
                     try Task.checkCancellation()
@@ -662,10 +790,12 @@ struct GlobalSearchView: View {
                 // "Movies: Loading full catalog…" when TV Shows is selected.
                 let scope = filter
                 if scope == "all" {
-                    // Three media types at most, never one network request per keystroke.
-                    async let movies: Void = load(.movies)
-                    async let live: Void = load(.live)
-                    _ = await (movies, live)
+                    // Movies first: Live TV loading no longer competes with
+                    // the movie catalog for bandwidth and CPU. Live results
+                    // fill in right after; FTS paints movie matches sooner.
+                    await load(.movies)
+                    guard !Task.isCancelled else { return }
+                    await load(.live)
                 } else if scope == LibraryKind.movies.rawValue {
                     await load(.movies)
                 } else if scope == LibraryKind.live.rawValue {
@@ -679,17 +809,34 @@ struct GlobalSearchView: View {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 await loadSeries(query)
             }
+            .task(id: "\(model.libraryRevision)") {
+                // Warm the movie catalog as soon as Search opens, before
+                // any typing, so the first query is not a cold load.
+                guard model.providerReady else { return }
+                catalog.prefetchSearchCatalog(model: model)
+            }
             .task(id: "\(query)-\(filter)-\(catalog.revision)-\(model.libraryRevision)") {
                 limit = 60
                 guard hasQuery else { results = []; return }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                // Fast path: answer from the on-disk FTS index (the same one
+                // TV-show search uses) so matches paint immediately without
+                // materializing the whole catalog. The in-memory scan below
+                // then replaces these with the full substring-match set.
+                if let indexed = await indexedResults() {
+                    guard !Task.isCancelled else { return }
+                    if !indexed.isEmpty { results = indexed }
+                }
                 let snapshot = LibraryKind.allCases.filter { choiceIncludes($0, filter: filter) }.flatMap { kind in
                     (catalog.searchable[kind] ?? []).filter { model.preferences.accepts($0, categories: catalog.knownCategories(kind: kind)) }
                 }
                 let term = query; let choice = filter
                 let worker = Task.detached(priority: .userInitiated) { UnifiedSearch.matches(snapshot, query: term, filter: choice) }
                 let found = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-                guard !Task.isCancelled else { return }; results = found
+                guard !Task.isCancelled else { return }
+                // An empty in-memory snapshot (catalog still loading) must not
+                // wipe FTS results already on screen.
+                if !found.isEmpty || !snapshot.isEmpty { results = found }
             }
             .fullScreenCover(item: $playing) { CatalogDestination(item: $0, channels: catalog.searchable[.live] ?? []) }
             .fullScreenCover(item: $selectedSeries) { series in
@@ -702,6 +849,32 @@ struct GlobalSearchView: View {
             let result = try await catalog.loadAll(kind: kind, model: model)
             if !Task.isCancelled && !result.notice.isEmpty { notices.append("\(kind.title): \(result.notice)") }
         } catch { if !Task.isCancelled { notices.append("\(kind.title): \(error.localizedDescription)") } }
+    }
+    /// FTS-indexed matches for the current query, or nil when the disk index
+    /// cannot answer (combined mode, M3U, or no snapshot stored yet).
+    /// Category visibility and US/English filtering mirror the in-memory
+    /// path: the query is scoped to enabled categories and every hit still
+    /// passes `preferences.accepts`, then version de-duplication.
+    private func indexedResults() async -> [SearchHit]? {
+        guard model.libraryMode == .separate, model.provider.kind == .xtream else { return nil }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard term.count >= 2 else { return nil }
+        let kinds = LibraryKind.allCases.filter { choiceIncludes($0, filter: filter) }
+        guard !kinds.isEmpty else { return nil }
+        var categoryIDs: [String] = []
+        var categoriesByKind: [LibraryKind: [CatalogCategory]] = [:]
+        for kind in kinds {
+            guard await PersistentCatalogIndex.shared.hasSearchIndex(scope: model.catalogCacheScope, kind: kind) else { continue }
+            let categories = (try? await catalog.categories(kind: kind, model: model)) ?? catalog.knownCategories(kind: kind)
+            categoriesByKind[kind] = categories
+            categoryIDs += categories.filter { model.preferences.allows($0, section: CatalogSection(kind)) }.map(\.id)
+        }
+        guard !categoryIDs.isEmpty, !Task.isCancelled else { return nil }
+        let matches = await PersistentCatalogIndex.shared.searchItems(
+            scope: model.catalogCacheScope, query: term,
+            kinds: Set(kinds), categoryIDs: categoryIDs, limit: 1000)
+        let visible = matches.filter { model.preferences.accepts($0, categories: categoriesByKind[$0.kind] ?? []) }
+        return MovieTitle.unique(visible).map { SearchHit(item: $0) }
     }
     private func loadSeries(_ term: String) async {
         let store = SeriesStore(model: model)

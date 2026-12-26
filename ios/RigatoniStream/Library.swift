@@ -94,7 +94,10 @@ actor PersistentCatalogIndex {
         return SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func loadCategories(scope: String, kind: String) -> [CatalogCategory]? {
+    /// Cached categories. With `allowStale`, an expired list is still
+    /// returned so callers can render/search immediately and refresh in the
+    /// background instead of blocking on the provider (stale-while-revalidate).
+    func loadCategories(scope: String, kind: String, allowStale: Bool = false) -> [CatalogCategory]? {
         guard let statement = statement("SELECT id,name,updated FROM catalog_categories WHERE scope=? AND kind=? ORDER BY rowid") else { return nil }
         defer { sqlite3_finalize(statement) }
         text(scope, at: 1, in: statement); text(kind, at: 2, in: statement)
@@ -103,7 +106,14 @@ actor PersistentCatalogIndex {
             fresh = fresh && isFresh(sqlite3_column_double(statement, 2))
             result.append(CatalogCategory(id: string(statement, 0), name: string(statement, 1)))
         }
-        return result.isEmpty || !fresh ? nil : result
+        return result.isEmpty || (!fresh && !allowStale) ? nil : result
+    }
+
+    func categoriesAreFresh(scope: String, kind: String) -> Bool {
+        guard let statement = statement("SELECT MIN(updated) FROM catalog_categories WHERE scope=? AND kind=?") else { return false }
+        defer { sqlite3_finalize(statement) }
+        text(scope, at: 1, in: statement); text(kind, at: 2, in: statement)
+        return sqlite3_step(statement) == SQLITE_ROW && isFresh(sqlite3_column_double(statement, 0))
     }
 
     func storeCategories(_ categories: [CatalogCategory], scope: String, kind: String) {
@@ -129,21 +139,47 @@ actor PersistentCatalogIndex {
         return sqlite3_step(statement) == SQLITE_ROW && isFresh(sqlite3_column_double(statement, 0))
     }
 
-    func loadItems(scope: String, kind: LibraryKind, categoryID: String) -> [CatalogItem]? {
-        guard hasCategory(scope: scope, kind: kind.rawValue, id: categoryID),
+    func loadItems(scope: String, kind: LibraryKind, categoryID: String, allowStale: Bool = false) -> [CatalogItem]? {
+        guard allowStale || hasCategory(scope: scope, kind: kind.rawValue, id: categoryID),
               let statement = statement("SELECT id,title,year,category_id,poster,ext,number,added,rating,provider_id FROM catalog_items WHERE scope=? AND kind=? AND category_id=?") else { return nil }
         defer { sqlite3_finalize(statement) }
         text(scope, at: 1, in: statement); text(kind.rawValue, at: 2, in: statement); text(categoryID, at: 3, in: statement)
         return readItems(statement, kind: kind)
     }
 
-    func loadSnapshot(scope: String, kind: LibraryKind, categoryIDs: [String]) -> [CatalogItem]? {
+    /// True when a snapshot for exactly these categories is inside its
+    /// freshness window, so no background refresh is needed.
+    func snapshotIsFresh(scope: String, kind: LibraryKind, categoryIDs: [String]) -> Bool {
+        guard let state = statement("SELECT signature,updated FROM catalog_snapshots WHERE scope=? AND kind=?") else { return false }
+        defer { sqlite3_finalize(state) }
+        text(scope, at: 1, in: state); text(kind.rawValue, at: 2, in: state)
+        return sqlite3_step(state) == SQLITE_ROW && string(state, 0) == Self.signature(categoryIDs) && isFresh(sqlite3_column_double(state, 1))
+    }
+
+    /// True when any snapshot exists for the kind, so the FTS index can answer
+    /// searches immediately (results are filtered to enabled categories in
+    /// the query itself) while a refresh runs in the background.
+    func hasSearchIndex(scope: String, kind: LibraryKind) -> Bool {
+        guard let state = statement("SELECT 1 FROM catalog_snapshots WHERE scope=? AND kind=? LIMIT 1") else { return false }
+        defer { sqlite3_finalize(state) }
+        text(scope, at: 1, in: state); text(kind.rawValue, at: 2, in: state)
+        return sqlite3_step(state) == SQLITE_ROW
+    }
+
+    /// Snapshot items for the given categories. With `allowStale`, expired
+    /// snapshots — and snapshots stored under a different category signature
+    /// (for example after toggling US/English filters) — still return the
+    /// rows that fall in the requested categories, so search never blocks on
+    /// a full reload; the caller refreshes in the background and swaps in
+    /// fresh results when they land.
+    func loadSnapshot(scope: String, kind: LibraryKind, categoryIDs: [String], allowStale: Bool = false) -> [CatalogItem]? {
         let sig = Self.signature(categoryIDs)
         guard let state = statement("SELECT signature,updated FROM catalog_snapshots WHERE scope=? AND kind=?") else { return nil }
         text(scope, at: 1, in: state); text(kind.rawValue, at: 2, in: state)
-        let matches = sqlite3_step(state) == SQLITE_ROW && string(state, 0) == sig && isFresh(sqlite3_column_double(state, 1))
+        let row = sqlite3_step(state) == SQLITE_ROW
+        let matches = row && string(state, 0) == sig && isFresh(sqlite3_column_double(state, 1))
         sqlite3_finalize(state)
-        guard matches else { return nil }
+        guard matches || (allowStale && row) else { return nil }
         guard !categoryIDs.isEmpty else { return [] }
         let placeholders = Array(repeating: "?", count: categoryIDs.count).joined(separator: ",")
         guard let query = statement("SELECT id,title,year,category_id,poster,ext,number,added,rating,provider_id FROM catalog_items WHERE scope=? AND kind=? AND category_id IN (\(placeholders))") else { return nil }
@@ -525,13 +561,27 @@ final class BoundedTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
 
 @MainActor
 final class PosterMemory {
-    static let shared = NSCache<NSURL, UIImage>()
-    static func configure() { shared.totalCostLimit = 48 * 1024 * 1024; shared.countLimit = 100 }
+    /// Keyed by artwork URL plus decode-size bucket, so a thumbnail decoded
+    /// for a 64-point search row is never reused (blurry) in a hero banner,
+    /// and search rows no longer pay to decode 1000-pixel images.
+    static let shared = NSCache<NSString, UIImage>()
+    static func configure() { shared.totalCostLimit = 48 * 1024 * 1024; shared.countLimit = 240 }
+    nonisolated static func key(url: URL, maxPixelSize: Int) -> NSString {
+        "\(url.absoluteString)|\(maxPixelSize)" as NSString
+    }
+    /// Decode target for a tile: its larger dimension at display scale,
+    /// rounded up to a 128-pixel bucket so nearby tile sizes share entries.
+    nonisolated static func maxPixelSize(for size: CGSize, scale: CGFloat) -> Int {
+        let needed = max(size.width, size.height) * max(scale, 1)
+        let bucket = Int((needed / 128).rounded(.up)) * 128
+        return min(1000, max(256, bucket))
+    }
 }
 
 struct ProviderPoster: View {
     let url: URL?
     let kind: LibraryKind
+    @Environment(\.displayScale) private var displayScale
     @State private var image: UIImage?
     var body: some View {
         GeometryReader { geometry in
@@ -543,38 +593,63 @@ struct ProviderPoster: View {
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 } else { Image(systemName: kind.symbol).font(.largeTitle).foregroundStyle(.gray).frame(maxWidth: .infinity, maxHeight: .infinity) }
             }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
-        }
-        .task(id: url) {
-            image = nil
-            guard let url else { return }
-            PosterMemory.configure()
-            if let cached = PosterMemory.shared.object(forKey: url as NSURL) { image = cached; return }
-            guard let data = try? await PosterImageLoader.shared.data(for: url), !Task.isCancelled else { return }
-            let worker = Task.detached(priority: .utility) { () -> UIImage? in
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                      let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 1000
-                      ] as CFDictionary) else { return nil }
-                return UIImage(cgImage: thumbnail)
+            .task(id: "\(url?.absoluteString ?? "")|\(PosterMemory.maxPixelSize(for: geometry.size, scale: displayScale))") {
+                await load(maxPixelSize: PosterMemory.maxPixelSize(for: geometry.size, scale: displayScale))
             }
-            let decoded = await worker.value
-            guard !Task.isCancelled, let decoded else { return }
-            PosterMemory.shared.setObject(decoded, forKey: url as NSURL, cost: (decoded.cgImage?.bytesPerRow ?? 0) * (decoded.cgImage?.height ?? 0))
-            image = decoded
         }
+    }
+    private func load(maxPixelSize: Int) async {
+        image = nil
+        guard let url else { return }
+        PosterMemory.configure()
+        let key = PosterMemory.key(url: url, maxPixelSize: maxPixelSize)
+        if let cached = PosterMemory.shared.object(forKey: key) { image = cached; return }
+        guard let data = try? await PosterImageLoader.shared.data(for: url), !Task.isCancelled else { return }
+        let worker = Task.detached(priority: .utility) { () -> UIImage? in
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                  ] as CFDictionary) else { return nil }
+            return UIImage(cgImage: thumbnail)
+        }
+        let decoded = await worker.value
+        guard !Task.isCancelled, let decoded else { return }
+        PosterMemory.shared.setObject(decoded, forKey: key, cost: (decoded.cgImage?.bytesPerRow ?? 0) * (decoded.cgImage?.height ?? 0))
+        image = decoded
     }
 }
 
-/// Reuses connections and coalesces duplicate artwork requests while keeping
-/// both the HTTP response cache and decoded images in memory only.
+/// Reuses connections and coalesces duplicate artwork requests. Artwork
+/// whose URL carries no credentials is kept in a capped on-disk cache so
+/// posters survive relaunch instead of re-fetching every session; URLs with
+/// userinfo or credential-like query items stay memory-only, matching the
+/// catalog index's poster policy. Credentialed provider API calls never go
+/// through this loader (they use ephemeral BoundedTransfer sessions).
 actor PosterImageLoader {
     static let shared = PosterImageLoader()
 
     private let dataCache = NSCache<NSURL, NSData>()
     private var inFlight: [URL: Task<Data, Error>] = [:]
-    private lazy var session: URLSession = {
+    /// Session for credential-free artwork: shared connection pool plus a
+    /// 64 MB disk cache in Caches (system-purgeable, excluded from backup).
+    private lazy var diskSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        configuration.urlCache = URLCache(memoryCapacity: 24 * 1024 * 1024,
+                                          diskCapacity: 64 * 1024 * 1024,
+                                          directory: caches?.appendingPathComponent("AntStreamsPosters", isDirectory: true))
+        configuration.requestCachePolicy = .returnCacheDataElseLoad
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpMaximumConnectionsPerHost = 8
+        configuration.timeoutIntervalForRequest = 12
+        configuration.timeoutIntervalForResource = 24
+        return URLSession(configuration: configuration)
+    }()
+    /// Session for artwork URLs that might embed credentials: memory only.
+    private lazy var memorySession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = URLCache(memoryCapacity: 24 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
         configuration.requestCachePolicy = .returnCacheDataElseLoad
@@ -589,11 +664,22 @@ actor PosterImageLoader {
         dataCache.countLimit = 240
     }
 
+    /// Only plain http(s) artwork without userinfo or credential-like query
+    /// items may touch the disk cache.
+    static func isDiskCacheable(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+              parts.user == nil, parts.password == nil else { return false }
+        let sensitive: Set<String> = ["user", "username", "password", "token", "auth", "key"]
+        return !(parts.queryItems ?? []).contains { sensitive.contains($0.name.lowercased()) }
+    }
+
     func data(for url: URL) async throws -> Data {
         guard TransportPolicy.permits(url) else { throw AppFailure("Artwork URL is blocked by this app build's network settings.") }
         if let cached = dataCache.object(forKey: url as NSURL) { return cached as Data }
         if let task = inFlight[url] { return try await task.value }
 
+        let session = Self.isDiskCacheable(url) ? diskSession : memorySession
         let task = Task<Data, Error> {
             var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
             request.setValue(ProviderHTTP.userAgent, forHTTPHeaderField: "User-Agent")

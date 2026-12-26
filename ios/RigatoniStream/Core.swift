@@ -961,7 +961,12 @@ final class AccountAPI {
         if successful { UserDefaults.standard.set(Date(), forKey: "ant-library-sync-" + scope) }
     }
     private func preload() {
-        guard libraryMode == .separate else { return }
+        // Combined mode has no disk snapshot sync; at least warm the merged
+        // movie catalog so the first search is not a cold multi-provider load.
+        if libraryMode == .combined {
+            if providerReady { catalog.prefetchSearchCatalog(model: self) }
+            return
+        }
         let source = provider; let revision = libraryRevision
         warmup = Task { @MainActor in
             // Warm category indexes only. Content and poster work begins when

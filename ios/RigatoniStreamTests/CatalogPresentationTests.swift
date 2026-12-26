@@ -49,6 +49,40 @@ final class CatalogPresentationTests: XCTestCase {
         XCTAssertNil(isolated)
     }
 
+    func testMovieSearchUsesFTSIndexAndStaleSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let index = PersistentCatalogIndex(databaseURL: directory.appendingPathComponent("catalog.sqlite"))
+        let provider = Provider()
+        let dark = CatalogItem(id: "201", name: "The Dark Knight", kind: .movies, fileExtension: "mkv", poster: nil, categoryID: "10", year: "2008")
+        let hidden = CatalogItem(id: "202", name: "Dark Waters", kind: .movies, fileExtension: "mp4", poster: nil, categoryID: "99", year: "2019")
+        await index.markSnapshot(scope: "test", kind: .movies, categoryIDs: ["10", "99"], items: [dark, hidden], provider: provider)
+
+        // FTS search is scoped to enabled categories, like series search.
+        let matches = await index.searchItems(scope: "test", query: "dark", kinds: [.movies], categoryIDs: ["10"])
+        XCTAssertEqual(matches.map(\.id), ["201"])
+        let hasIndex = await index.hasSearchIndex(scope: "test", kind: .movies)
+        XCTAssertTrue(hasIndex)
+
+        // A different filter signature misses the strict snapshot but the
+        // stale-while-revalidate read still returns the enabled rows.
+        let strict = await index.loadSnapshot(scope: "test", kind: .movies, categoryIDs: ["10"])
+        XCTAssertNil(strict)
+        let stale = await index.loadSnapshot(scope: "test", kind: .movies, categoryIDs: ["10"], allowStale: true)
+        XCTAssertEqual(stale?.map(\.id), ["201"])
+        let fresh = await index.snapshotIsFresh(scope: "test", kind: .movies, categoryIDs: ["10", "99"])
+        XCTAssertTrue(fresh)
+    }
+
+    func testPosterDiskCacheRejectsCredentialURLs() {
+        XCTAssertTrue(PosterImageLoader.isDiskCacheable(URL(string: "https://images.example/poster.jpg")!))
+        XCTAssertFalse(PosterImageLoader.isDiskCacheable(URL(string: "https://images.example/poster.jpg?token=secret")!))
+        XCTAssertFalse(PosterImageLoader.isDiskCacheable(URL(string: "https://user:pass@images.example/poster.jpg")!))
+        XCTAssertEqual(PosterMemory.maxPixelSize(for: CGSize(width: 64, height: 90), scale: 3), 384)
+        XCTAssertEqual(PosterMemory.maxPixelSize(for: CGSize(width: 400, height: 600), scale: 2), 1000)
+    }
+
     func testCleanNamesMatchProviderSamples() {
         let samples: [(String, String)] = [
             ("US| TUBI RAW 60fps", "Tubi"),
